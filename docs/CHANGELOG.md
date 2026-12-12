@@ -4,6 +4,34 @@ This public changelog intentionally omits deployment topology, private service
 identifiers, production log excerpts, credentials, and environment-specific
 filesystem paths.
 
+## v1.70 (2026-12-12, personal fork)
+
+### Fixed — a sealed card no longer renders with its process panel auto-expanded
+
+- Fold a `collapsible_panel` that overflows a page instead of exploding it.
+  `paginate_card` used to flatten an over-budget panel into bare top-level
+  elements, which dropped the panel's `expanded` flag; a long turn therefore
+  sealed with every folded tool step and reasoning round exposed on the card.
+- Keep the panel wrapper, its `expanded` state and its element id across
+  pagination, and count dropped rows into the existing "N items folded" hint
+  row so the fold is never silent.
+- Trim on a deep copy: `paginate_card` renders a card, and callers still hold
+  the original (a session's saved snapshot, a retry's rebuilt card).
+- Fall back to flattening only when even a hint-only panel cannot fit, making
+  it the last resort rather than the first.
+
+### Validation
+
+- Full default suite: **2,372 passed** (v1.69 baseline 2,364 + 8 new), one
+  pre-existing unrelated failure.
+- New `tests/test_paginate_panel_collapse.py` covers collapsed and expanded
+  panels surviving pagination, the hint row recording trimmed rows, every page
+  staying within budget, the source panel not being mutated, and the existing
+  markdown-split and unfittable-component behaviour.
+- An oversized 150 KB seal card now paginates to a single page that keeps the
+  collapsed panel and folds 44 rows into its hint row.
+- `git diff --check` passes.
+
 ## v1.69 (2026-11-28, personal fork)
 
 ### Fixed — native message suppression after busy-turn interruptions

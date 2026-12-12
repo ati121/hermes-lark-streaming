@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Mapping
 from typing import Any
 
 from .budget import CARD_BUDGET_BYTES, CARD_ELEMENT_LIMIT, card_fits, split_plain_text
 from .elements import (
     ANSWER_ELEMENT_ID,
+    COLLAPSE_HINT_ELEMENT_ID,
     UNIFIED_PANEL_ELEMENT_ID,
     _build_unified_panel_placeholder,
+    _collapse_hint,
+    _collapse_hint_counts,
+    _collapse_hint_text,
     _loading_element,
     _loading_hint_element,
     _streaming_element,
@@ -164,6 +169,36 @@ def card_visible_text(card: dict[str, Any]) -> str:
     return "\n\n".join(part for part in texts(card["body"]["elements"]) if part.strip())
 
 
+def _fold_panel_to_fit(panel: dict[str, Any], *, fits) -> dict[str, Any] | None:
+    """Fold a panel's rows until the panel itself fits, keeping its wrapper.
+
+    Returns a trimmed copy, or ``None`` when even a hint-only panel is over
+    budget — the caller then falls back to flattening.
+
+    The copy matters: ``paginate_card`` renders a card, and callers keep the
+    original around (a session's saved snapshot, a retry's rebuilt card).
+    Dropped rows are counted into the panel's existing hint row so the fold is
+    never silent.
+    """
+    folded = copy.deepcopy(panel)
+    children: list[dict] = folded.get("elements", [])
+    hint = children[0] if children and children[0].get("element_id") == COLLAPSE_HINT_ELEMENT_ID else None
+    rounds, tools, other = _collapse_hint_counts(hint) if hint else (0, 0, 0)
+    if hint:
+        children.pop(0)
+    children.insert(0, _collapse_hint(_collapse_hint_text(rounds, tools, other), None))
+    if fits(folded):
+        return folded
+
+    while len(children) > 1:
+        children.pop(1)
+        other += 1
+        children[0]["content"] = _collapse_hint_text(rounds, tools, other)
+        if fits(folded):
+            return folded
+    return None
+
+
 def paginate_card(card: dict[str, Any]) -> list[dict[str, Any]]:
     """Pack a rendered card into ordered Feishu-sized pages without dropping body text."""
     elements = card["body"]["elements"]
@@ -211,6 +246,16 @@ def paginate_card(card: dict[str, Any]) -> list[dict[str, Any]]:
                             }
                         yield {"tag": "div", "text": text}
         elif element.get("tag") == "collapsible_panel":
+            # Folding the panel's own rows keeps its wrapper — and with it the
+            # ``expanded`` flag a user may have toggled. Exploding the panel
+            # into bare top-level elements dropped that flag, so a sealed card
+            # rendered with every folded tool step and reasoning round exposed.
+            folded = _fold_panel_to_fit(element, fits=lambda panel: fits(page([panel], first=first), first=first))
+            if folded is not None:
+                yield folded
+                return
+            # The header alone still does not fit: only then fall back to
+            # flattening, which is the last resort rather than the first.
             title = element.get("header", {}).get("title")
             if title and title.get("content"):
                 yield from components({"tag": "markdown", "content": title["content"]}, first=first)
