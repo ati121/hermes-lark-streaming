@@ -4,6 +4,32 @@ This public changelog intentionally omits deployment topology, private service
 identifiers, production log excerpts, credentials, and environment-specific
 filesystem paths.
 
+## v1.70 (2026-12-13, personal fork)
+
+### Fixed — Feishu reply targets for status messages and cards
+
+- In DMs and ordinary groups, Hindsight and other native status notices now
+  reply to the same user message as the streaming card. Explicit reply targets
+  and existing topics take precedence. Notices remain separate native messages
+  so Hermes can still edit and clean them up.
+- Follow the active card after repeated interruptions. Keep reply context
+  scoped to the chat and profile, including when a worker starts without the
+  caller's context. Background tasks and internal wakes stay standalone.
+- Recognize Hermes' `reply_to_message_id` on clarification cards and preserve
+  the target when converting gateway notifications to cards, including pages
+  added by later edits.
+- Keep topic replies in their topic. Only a confirmed withdrawn or missing
+  flat reply target can trigger a standalone card fallback; an uncertain
+  delivery is not sent again.
+
+### Validation
+
+- Full default suite: **2,395 passed**. Regression coverage includes native
+  receipts, worker handoff, profile isolation, topic routing, interruptions,
+  pagination, withdrawn messages and unconfirmed deliveries.
+- Offline Hermes routing checks verified ordinary replies, explicit targets,
+  topics and fallback after withdrawal. No live Feishu messages were sent.
+
 ## v1.69 (2026-11-28, personal fork)
 
 ### Fixed — native message suppression after busy-turn interruptions

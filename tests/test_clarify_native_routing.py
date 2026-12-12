@@ -250,6 +250,50 @@ def test_recreated_adapter_is_patched_when_class_id_is_reused(monkeypatch, via_f
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("metadata", "expected"), [
+    (None, "om_question"),
+    ({"reply_to_message_id": "om_official", "message_id": "om_old"}, "om_official"),
+    ({"thread_id": "omt_topic", "reply_to_message_id": "om_topic"}, "om_topic"),
+    ({"reply_to": "om_legacy"}, "om_legacy"),
+    ({"message_id": "om_legacy"}, "om_legacy"),
+])
+async def test_clarify_replies_to_the_requested_target_or_current_card(native_adapter, monkeypatch, metadata, expected):
+    adapter, _, host = native_adapter
+    host.mark_awaiting_text = Mock()
+    client = SimpleNamespace(reply_card=AsyncMock(return_value="om_prompt"), send_card_to_chat=AsyncMock())
+    ctrl = SimpleNamespace(
+        enabled=True, _client_ok=lambda: True, _client=client, _sess_items_snapshot=list,
+        _get_session_for_delivery=lambda _: None,
+    )
+    monkeypatch.setattr("hermes_lark_streaming.controller.get_controller", lambda: ctrl)
+    monkeypatch.setattr(patch_adapter, "_send_result", SimpleNamespace)
+    token = patch_adapter._msg_ctx.set({"event_message_id": "om_question", "chat_id": "chat"})
+    send = patch_adapter._wrap_feishu_adapter_send_clarify(AsyncMock())
+    try:
+        result = await send(adapter, "chat", "Choose", ["Yes", "No"], "prompt", "session", metadata=metadata)
+        assert result.message_id == adapter._clarify_state["prompt"]["message_id"] == "om_prompt"
+        client.reply_card.assert_awaited_once()
+        assert client.reply_card.await_args.args[0] == expected
+        assert client.reply_card.await_args.kwargs.get("reply_in_thread", False) == bool((metadata or {}).get("thread_id"))
+        client.send_card_to_chat.assert_not_awaited()
+    finally:
+        patch_adapter._msg_ctx.reset(token)
+        patch_adapter._unregister_gateway_card("om_prompt")
+        with patch_adapter._clarify_lock:
+            patch_adapter._clear_clarify_locked("prompt")
+
+
+@pytest.mark.asyncio
+async def test_clarify_topic_without_anchor_keeps_native_topic_resolution():
+    original = AsyncMock(return_value="native")
+    send = patch_adapter._wrap_feishu_adapter_send_clarify(original)
+    adapter = object()
+    metadata = {"thread_id": "omt_topic"}
+    assert await send(adapter, "chat", "Choose", [], "cid", "session", metadata=metadata) == "native"
+    original.assert_awaited_once_with(adapter, "chat", "Choose", [], "cid", "session", metadata=metadata)
+
+
+@pytest.mark.asyncio
 async def test_sent_card_registers_native_retirement_and_authorization_state(monkeypatch):
     adapter = SimpleNamespace(_clarify_state={}, _validate_card_action=Mock())
     client = SimpleNamespace(send_card_to_chat=AsyncMock(return_value="sent-card"))

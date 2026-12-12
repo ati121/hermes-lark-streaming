@@ -116,8 +116,9 @@ def _get_config():
     from ..config import Config, hermes_home
     return Config(hermes_home())
 
-_msg_ctx: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
-    "hermes_lark_streaming_msg_ctx", default=None
+_msg_ctx: contextvars.ContextVar[dict[str, Any] | None] = shared_object(
+    "patching.msg_ctx",
+    lambda: contextvars.ContextVar("hermes_lark_streaming_msg_ctx", default=None),
 )
 
 # ── Cross-copy shared state (multiplex) ────────────────────────────────

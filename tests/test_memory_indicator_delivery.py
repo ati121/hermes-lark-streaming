@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import importlib
 import importlib.util
 import sys
@@ -18,6 +19,7 @@ from hermes_lark_streaming.patching import (
     _patched_feishu_classes,
 )
 from hermes_lark_streaming.patching import adapter as adapter_patch
+from hermes_lark_streaming.patching import gateway as gateway_patch
 from hermes_lark_streaming.patching.status import _wrap_gateway_status_send
 
 
@@ -45,13 +47,15 @@ def indicator_delivery(monkeypatch):
 
     adapter = Adapter()
     _patched_feishu_classes.add(Adapter)
-    session = SimpleNamespace(card_msg_id=None, state="creating")
+    session = SimpleNamespace(
+        card_msg_id=None, state="creating", chat_id="chat", message_id="om_question", anchor_id=None, standalone=False,
+    )
     controller = SimpleNamespace(
         enabled=True,
         _get_session_for_delivery=Mock(return_value=session),
         _do_gateway_deliver=AsyncMock(return_value=("om_gateway_card", "gateway_card")),
     )
-    ctx = {"event_message_id": "om_question", "card_sent": False}
+    ctx = {"event_message_id": "om_question", "chat_id": "chat", "card_sent": False}
     token = _msg_ctx.set(ctx)
     gateway_cards = {}
     monkeypatch.setattr("hermes_lark_streaming.controller.get_controller", lambda: controller)
@@ -126,6 +130,60 @@ async def test_status_send_reaches_transport_before_and_after_card_creation(
     assert delivery.gateway_cards == {}
     delivery.controller._do_gateway_deliver.assert_not_awaited()
     assert _gateway_status_ctx.get() is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("anchor", [None, "om_explicit"])
+async def test_status_preserves_explicit_target_or_replies_before_creation(indicator_delivery, anchor):
+    delivery = indicator_delivery
+    token = _gateway_status_ctx.set(True)
+    try:
+        result = await delivery.adapter.send("chat", "recall", reply_to=anchor)
+    finally:
+        _gateway_status_ctx.reset(token)
+    assert result is delivery.delivered
+    assert delivery.original_send.await_args.kwargs["reply_to"] == (anchor or "om_question")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("message_id", "standalone", "expected"), [
+    ("om_question", False, "om_question"),
+    ("om_task", True, None),
+    ("hls-recovery-test", False, None),
+    ("om_question-cont-1", False, None),
+])
+async def test_missing_session_falls_back_only_to_real_user_message(indicator_delivery, message_id, standalone, expected):
+    delivery = indicator_delivery
+    delivery.controller._get_session_for_delivery.return_value = None
+    delivery.ctx.update(event_message_id=message_id, standalone=standalone)
+    await _wrap_gateway_status_send(_host_status_send)(delivery.adapter, "chat", "lifecycle", "notice", None)
+    assert delivery.original_send.await_args.kwargs["reply_to"] == expected
+
+
+@pytest.mark.asyncio
+async def test_worker_without_inherited_context_schedules_status_for_registered_turn(indicator_delivery, monkeypatch):
+    delivery = indicator_delivery
+    loop = asyncio.get_running_loop()
+    agent = SimpleNamespace(session_id="session-worker")
+    monkeypatch.setattr("hermes_lark_streaming.patching.callbacks._maybe_wrap_callbacks", lambda agent: None)
+    monkeypatch.setitem(gateway_patch._session_contexts, agent.session_id, {
+        **delivery.ctx, "profile_home": gateway_patch.hermes_home(),
+    })
+
+    def conversation(agent, user_message, **kwargs):
+        status = _wrap_gateway_status_send(_host_status_send)(delivery.adapter, "chat", "lifecycle", "notice", None)
+        return asyncio.run_coroutine_threadsafe(status, loop).result(timeout=3)
+
+    def worker():
+        result = gateway_patch._wrap_run_conversation(conversation)(agent, "question")
+        assert _msg_ctx.get() is None
+        return result
+
+    result = await loop.run_in_executor(None, contextvars.Context().run, worker)
+    assert result is delivery.delivered
+    delivery.original_send.assert_awaited_once_with(
+        delivery.adapter, "chat", "notice", reply_to="om_question", metadata=None,
+    )
 
 
 @pytest.mark.asyncio
@@ -400,6 +458,9 @@ async def test_status_scope_is_shared_across_profile_plugin_copies(monkeypatch):
         patching_b = load_copy(namespaces[1])
         status_a = importlib.import_module(f"{namespaces[0]}.patching.status")
         adapter_b = importlib.import_module(f"{namespaces[1]}.patching.adapter")
+        controller_b = importlib.import_module(f"{namespaces[1]}.controller")
+        controller = SimpleNamespace(enabled=True, _get_session_for_delivery=lambda _: None)
+        monkeypatch.setattr(controller_b, "get_controller", lambda: controller)
         delivered = SimpleNamespace(success=True, message_id="om_cross_profile_indicator")
         original_send = AsyncMock(return_value=delivered)
         monkeypatch.setattr(adapter_b, "_send_result", lambda **kwargs: SimpleNamespace(**kwargs))
@@ -408,20 +469,22 @@ async def test_status_scope_is_shared_across_profile_plugin_copies(monkeypatch):
             send = adapter_b._wrap_feishu_adapter_send(original_send)
 
         patching_b._patched_feishu_classes.add(Adapter)
-        token = patching_b._msg_ctx.set({"event_message_id": "profile-B-question", "card_sent": True})
+        token = patching_a._msg_ctx.set({"event_message_id": "om_profile_b", "chat_id": "chat", "card_sent": True})
         try:
             adapter = Adapter()
             result = await status_a._wrap_gateway_status_send(_host_status_send)(
                 adapter, "chat", "memory_recall", "👁️ Hindsight", None,
             )
             assert result is delivered
-            original_send.assert_awaited_once()
+            original_send.assert_awaited_once_with(
+                adapter, "chat", "👁️ Hindsight", reply_to="om_profile_b", metadata=None,
+            )
             await adapter.send("chat", "final answer")
             original_send.assert_awaited_once()
             assert patching_a._gateway_status_ctx.get() is False
             assert patching_b._gateway_status_ctx.get() is False
         finally:
-            patching_b._msg_ctx.reset(token)
+            patching_a._msg_ctx.reset(token)
             patching_b._patched_feishu_classes.discard(Adapter)
     finally:
         for namespace in namespaces:

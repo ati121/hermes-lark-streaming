@@ -65,6 +65,16 @@ async def test_connection_failure_retries_same_idempotent_request(delivery, meth
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("topic", [False, True])
+async def test_card_reply_uses_in_thread_flag_only_for_topics(delivery, topic):
+    await delivery.client.reply_card("om_anchor", {}, reply_in_thread=topic)
+    request = delivery.reply.await_args.args[0]
+    assert request.message_id == "om_anchor"
+    assert bool(request.request_body.reply_in_thread) is topic
+    delivery.create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_standalone_text_uses_chat_recipient_and_text_payload(delivery):
     await delivery.client.send_text_to_chat("target-chat", "visible answer")
     request = delivery.create.await_args.args[0]

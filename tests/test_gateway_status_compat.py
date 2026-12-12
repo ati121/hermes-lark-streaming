@@ -130,7 +130,10 @@ def host_status(monkeypatch):
 
     adapter = Adapter()
     P._patched_feishu_classes.add(Adapter)
-    session = SimpleNamespace(card_msg_id="om_streaming_card", state="streaming")
+    session = SimpleNamespace(
+        message_id="om_question", chat_id="chat", anchor_id="om_redirect", standalone=False,
+        card_msg_id="om_streaming_card", state="streaming",
+    )
     controller = SimpleNamespace(enabled=True, _get_session_for_delivery=Mock(return_value=session))
     monkeypatch.setattr("hermes_lark_streaming.controller.get_controller", lambda: controller)
     monkeypatch.setattr(adapter_patch, "_send_result", lambda **kwargs: SimpleNamespace(**kwargs))
@@ -152,11 +155,11 @@ def host_status(monkeypatch):
         return task
 
     progress._schedule = schedule
-    token = P._msg_ctx.set({"event_message_id": "om_question", "card_sent": False})
+    token = P._msg_ctx.set({"event_message_id": "om_question", "chat_id": "chat", "card_sent": False})
     try:
         yield SimpleNamespace(
             host=host, progress=progress, ctx=ctx, tasks=tasks, receipt=receipt,
-            adapter=adapter, transport=transport, bot_notices=bot_notices,
+            adapter=adapter, transport=transport, bot_notices=bot_notices, session=session,
         )
     finally:
         P._msg_ctx.reset(token)
@@ -193,6 +196,49 @@ async def test_prebound_official_callback_observes_patch_and_tracks_native_recei
         metadata=host_status.ctx._status_thread_metadata,
     )
     assert P._gateway_status_ctx.get() is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("metadata", "expected"), [
+    (None, "om_redirect"),
+    ({"opaque": "keep"}, "om_redirect"),
+    ({"reply_to_message_id": "om_explicit"}, "om_explicit"),
+    ({"thread_id": "topic"}, None),
+])
+async def test_official_status_callback_targets_the_card_without_mutating_metadata(host_status, metadata, expected):
+    assert P._patch_gateway_status()
+    host_status.ctx._status_thread_metadata = metadata
+    before = metadata.copy() if metadata else None
+    content = "👁️ Hindsight — recalled 3 memories"
+    host_status.progress._status_callback_sync("lifecycle", content)
+    assert await _settle_callbacks(host_status) == [host_status.receipt]
+    host_status.transport.assert_awaited_once_with(
+        host_status.adapter, "chat", content, reply_to=expected, metadata=metadata,
+    )
+    assert host_status.transport.await_args.kwargs["metadata"] is metadata
+    assert metadata == before
+    assert host_status.ctx._cleanup_msg_ids == [host_status.receipt.message_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["standalone", "other_chat", "other_session_chat", "other_profile", "cron"])
+async def test_status_never_borrows_an_unrelated_turn_anchor(host_status, case, monkeypatch, tmp_path):
+    assert P._patch_gateway_status()
+    host_status.ctx._status_thread_metadata = None
+    if case == "standalone":
+        host_status.session.standalone = True
+    elif case == "other_chat":
+        host_status.ctx._status_chat_id = "other"
+    elif case == "other_session_chat":
+        host_status.session.chat_id = "other"
+    elif case == "other_profile":
+        P._msg_ctx.get()["profile_home"] = tmp_path / "profile-a"
+        monkeypatch.setattr(adapter_patch, "hermes_home", lambda: tmp_path / "profile-b")
+    else:
+        monkeypatch.setattr(adapter_patch, "_cron_delivery_ctx", SimpleNamespace(get=lambda: {"job_id": "cron"}))
+    host_status.progress._status_callback_sync("lifecycle", "notice")
+    assert await _settle_callbacks(host_status) == [host_status.receipt]
+    assert host_status.transport.await_args.kwargs["reply_to"] is None
 
 
 @pytest.mark.asyncio

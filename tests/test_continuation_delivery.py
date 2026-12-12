@@ -122,7 +122,7 @@ async def test_undelivered_continuation_keeps_native_fallback(delivery, conditio
 
 @pytest.mark.asyncio
 async def test_memory_status_keeps_native_receipt_with_continuation(delivery):
-    _interrupt(delivery, 3)
+    tail = _interrupt(delivery, 3)
     token = P._gateway_status_ctx.set(True)
     try:
         result = await delivery.adapter.send("chat1", "Hindsight — recalled 3 memories")
@@ -130,7 +130,10 @@ async def test_memory_status_keeps_native_receipt_with_continuation(delivery):
         P._gateway_status_ctx.reset(token)
 
     assert result is delivery.receipt
-    delivery.native_send.assert_awaited_once()
+    assert tail.anchor_id == "om_followup_3"
+    delivery.native_send.assert_awaited_once_with(
+        delivery.adapter, "chat1", "Hindsight — recalled 3 memories", reply_to=tail.anchor_id, metadata=None,
+    )
     assert delivery.context["card_sent"] is False
 
 

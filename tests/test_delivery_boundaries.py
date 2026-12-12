@@ -262,6 +262,88 @@ async def test_gateway_reactions_preserve_original_payload(delivery_card, monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("reply_to", "metadata", "expected"), [
+    ("om_explicit", {"reply_to_message_id": "om_other"}, "om_explicit"),
+    (None, {"reply_to_message_id": "om_target"}, "om_target"),
+    (None, {"thread_id": "omt_topic", "reply_to_message_id": "om_topic"}, "om_topic"),
+])
+async def test_gateway_send_and_new_edit_pages_share_original_target(
+    delivery_card, monkeypatch, reply_to, metadata, expected,
+):
+    from hermes_lark_streaming.patching.adapter import _unregister_gateway_card
+
+    ctrl, session = delivery_card
+    monkeypatch.setattr("hermes_lark_streaming.controller.get_controller", lambda: ctrl)
+    monkeypatch.setattr("hermes_lark_streaming.patching.adapter._get_config", lambda: ctrl._cfg)
+    monkeypatch.setattr("hermes_lark_streaming.patching.adapter._send_result", SimpleNamespace)
+    native_send = AsyncMock()
+    adapter_type = type("Adapter", (), {})
+    _patched_feishu_classes.add(adapter_type)
+    ids = iter(f"om_reply_page_{index}" for index in range(100))
+    ctrl._client.reply_card.side_effect = lambda *args, **kwargs: next(ids)
+    token = _msg_ctx.set(None)
+    try:
+        result = await _wrap_feishu_adapter_send(native_send)(
+            adapter_type(), session.chat_id, "长正文🙂\n" * 3000, reply_to=reply_to, metadata=metadata,
+        )
+        assert result.message_id == "om_reply_page_0"
+        initial_count = ctrl._client.reply_card.await_count
+        assert initial_count > 1
+        assert await ctrl._do_gateway_card_update(
+            chat_id=session.chat_id, card_msg_id=result.message_id, content="长正文🙂\n" * 6000,
+        )
+        assert ctrl._client.reply_card.await_count > initial_count
+        for call in ctrl._client.reply_card.await_args_list:
+            assert call.args[0] == expected
+            assert call.kwargs.get("reply_in_thread", False) == bool(metadata.get("thread_id"))
+        ctrl._client.send_card_to_chat.assert_not_awaited()
+        native_send.assert_not_awaited()
+    finally:
+        _msg_ctx.reset(token)
+        _unregister_gateway_card("om_reply_page_0")
+        _patched_feishu_classes.discard(adapter_type)
+
+
+@pytest.mark.asyncio
+async def test_gateway_topic_without_anchor_uses_native_lookup_once(delivery_card, monkeypatch):
+    ctrl, session = delivery_card
+    monkeypatch.setattr("hermes_lark_streaming.controller.get_controller", lambda: ctrl)
+    native_send = AsyncMock(side_effect=OSError("native failure"))
+    adapter_type = type("Adapter", (), {})
+    _patched_feishu_classes.add(adapter_type)
+    metadata = {"thread_id": "omt_topic"}
+    token = _msg_ctx.set(None)
+    try:
+        with pytest.raises(OSError, match="native failure"):
+            await _wrap_feishu_adapter_send(native_send)(adapter_type(), session.chat_id, "notice", metadata=metadata)
+        native_send.assert_awaited_once()
+        assert native_send.await_args.kwargs["metadata"] is metadata
+        ctrl._client.send_card_to_chat.assert_not_awaited()
+    finally:
+        _msg_ctx.reset(token)
+        _patched_feishu_classes.discard(adapter_type)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [230011, 231003])
+async def test_withdrawn_anchor_only_falls_back_after_definite_flat_reply_failure(delivery_card, code):
+    from hermes_lark_streaming.controller.mixin import send_static_card
+    from hermes_lark_streaming.feishu import MessageDeliveryUncertain
+
+    ctrl, session = delivery_card
+    client = ctrl._client
+    client.reply_card.side_effect = FeishuAPIError("withdrawn", code=code)
+    with pytest.raises(FeishuAPIError):
+        await send_static_card(client, session.chat_id, {}, reply_to="om_gone", reply_in_thread=True)
+    client.send_card_to_chat.assert_not_awaited()
+    assert await send_static_card(client, session.chat_id, {}, reply_to="om_gone", reply_in_thread=False) == "om_notification"
+    client.reply_card.side_effect = MessageDeliveryUncertain("lost response", code=code)
+    with pytest.raises(MessageDeliveryUncertain):
+        await send_static_card(client, session.chat_id, {}, reply_to="om_gone", reply_in_thread=False)
+    client.send_card_to_chat.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_gateway_status_uses_latest_edited_content(delivery_card):
     from hermes_lark_streaming.patching.adapter import _unregister_gateway_card
 

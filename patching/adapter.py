@@ -11,6 +11,7 @@ import time
 from typing import Any, Callable
 
 from .. import __version__
+from ..config import hermes_home
 from . import (
     _cron_delivery_ctx,
     _gateway_status_ctx,
@@ -83,6 +84,41 @@ async def _deliver_cron_card(chat_id: str, content: str) -> bool:
     return True
 
 
+def _turn_reply_anchor(chat_id: str) -> str | None:
+    """Resolve only this turn's card, including a live busy-turn continuation."""
+    ctx = _msg_ctx.get()
+    if not ctx or not chat_id or ctx.get("standalone") or _cron_delivery_ctx.get() is not None:
+        return None
+    if ctx.get("chat_id") and ctx["chat_id"] != chat_id:
+        return None
+    if ctx.get("profile_home") is not None and ctx["profile_home"] != hermes_home():
+        return None
+    event_id = ctx.get("event_message_id") or ctx.get("message_id")
+    if not event_id:
+        return None
+    try:
+        from ..controller import get_controller
+
+        ctrl = get_controller()
+        if not ctrl or not ctrl.enabled:
+            return None
+        session = ctrl._get_session_for_delivery(event_id)
+        if session is not None:
+            if session.chat_id != chat_id or session.standalone:
+                return None
+            anchor = session.anchor_id or session.message_id
+        elif ctx.get("chat_id") == chat_id:
+            anchor = ctx.get("anchor_id") or event_id
+        else:
+            return None
+    except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError):
+        _logger.debug("HLS: turn reply anchor unavailable", exc_info=True)
+        return None
+    if isinstance(anchor, str) and anchor.startswith("om_") and "-cont-" not in anchor:
+        return anchor
+    return None
+
+
 def _wrap_feishu_adapter_send(orig_send: Callable) -> Callable:
     """Intercept ``FeishuAdapter.send()`` — convert text to gateway cards."""
     async def _intercepted_send(self_feishu, chat_id, content, reply_to=None, metadata=None, **kwargs):
@@ -113,6 +149,9 @@ def _wrap_feishu_adapter_send(orig_send: Callable) -> Callable:
         # the agent's answer. Keep the native receipt/message id so status edits
         # and progress cleanup can address the message that was actually sent.
         if _gateway_status_ctx.get():
+            routing = metadata if isinstance(metadata, dict) else {}
+            if not reply_to and not routing.get("thread_id"):
+                reply_to = routing.get("reply_to_message_id") or _turn_reply_anchor(chat_id)
             return await orig_send(self_feishu, chat_id, content, reply_to=reply_to, metadata=metadata, **kwargs)
 
         from ..controller.mixin import PartialCardDelivery
@@ -209,6 +248,10 @@ def _wrap_feishu_adapter_send(orig_send: Callable) -> Callable:
             chat_id[:12] if chat_id else "?",
             len(content),
         )
+        routing = metadata if isinstance(metadata, dict) else {}
+        reply_in_thread = bool(routing.get("thread_id"))
+        if reply_in_thread and not (reply_to or routing.get("reply_to_message_id")):
+            return await orig_send(self_feishu, chat_id, content, reply_to=reply_to, metadata=metadata, **kwargs)
         try:
             from ..controller import get_controller
             ctrl = get_controller()
@@ -216,9 +259,10 @@ def _wrap_feishu_adapter_send(orig_send: Callable) -> Callable:
                 cleaned = _text_content
 
                 category = _classify_gateway_message(cleaned or content)
+                reply_to = reply_to or routing.get("reply_to_message_id")
                 card_msg_id, card_id = await ctrl._do_gateway_deliver(
                     chat_id, cleaned.strip() if cleaned.strip() else content,
-                    category=category,
+                    category=category, reply_to=reply_to, reply_in_thread=reply_in_thread,
                 )
                 if card_msg_id:
                     _logger.info(
@@ -261,6 +305,7 @@ def _register_gateway_card(
     card_msg_id: str, *, chat_id: str, card_id: str | None, category: str,
     card: dict[str, Any] | None = None,
     continuation_ids: list[str] | None = None,
+    reply_to: str | None = None, reply_in_thread: bool = False,
 ) -> None:
     """Register a gateway card so edit_message can update it later."""
     if not card_msg_id:
@@ -272,6 +317,8 @@ def _register_gateway_card(
             info["card"] = copy.deepcopy(card)
         if continuation_ids is not None:
             info["continuation_ids"] = continuation_ids
+        if reply_to:
+            info.update(reply_to=reply_to, reply_in_thread=reply_in_thread)
         # v1.3.1: prune oldest entries when over capacity
         _GATEWAY_CARDS_MAX = 500
         if len(_gateway_cards) > _GATEWAY_CARDS_MAX:
@@ -492,6 +539,7 @@ def _wrap_feishu_adapter_send_clarify(orig_send_clarify: Callable) -> Callable:
     async def _intercepted_send_clarify(
         self_feishu, chat_id, question, choices, clarify_id, session_key, metadata=None, **kwargs
     ):
+        from ..controller.mixin import send_static_card
         from ..feishu import MessageDeliveryUncertain
 
         _logger.info(
@@ -503,6 +551,17 @@ def _wrap_feishu_adapter_send_clarify(orig_send_clarify: Callable) -> Callable:
 
         # Prune expired clarify data before creating new entries
         _prune_expired_clarify()
+
+        routing = metadata if isinstance(metadata, dict) else {}
+        reply_in_thread = bool(routing.get("thread_id"))
+        reply_to = (
+            kwargs.get("reply_to") or routing.get("reply_to_message_id")
+            or routing.get("reply_to") or routing.get("message_id")
+        )
+        if reply_in_thread and not reply_to:
+            return await orig_send_clarify(
+                self_feishu, chat_id, question, choices, clarify_id, session_key, metadata=metadata, **kwargs,
+            )
 
         try:
             from ..controller import get_controller
@@ -551,16 +610,11 @@ def _wrap_feishu_adapter_send_clarify(orig_send_clarify: Callable) -> Callable:
             )
             original_choices = [answer for _, answer in clarify_choice_pairs(choices)]
 
-            # Send the card via FeishuClient
-            reply_to = None
-            if metadata and isinstance(metadata, dict):
-                reply_to = metadata.get("reply_to") or metadata.get("message_id")
-
+            reply_to = reply_to or _turn_reply_anchor(chat_id)
             try:
-                if reply_to:
-                    card_msg_id = await ctrl._client.reply_card(reply_to, card)
-                else:
-                    card_msg_id = await ctrl._client.send_card_to_chat(chat_id, card)
+                card_msg_id = await send_static_card(
+                    ctrl._client, chat_id, card, reply_to=reply_to, reply_in_thread=reply_in_thread,
+                )
             except MessageDeliveryUncertain:
                 card_msg_id = ""
                 _logger.warning("clarify card: Feishu did not confirm delivery id=%s", clarify_id[:12], exc_info=True)
@@ -585,7 +639,10 @@ def _wrap_feishu_adapter_send_clarify(orig_send_clarify: Callable) -> Callable:
                     _legacy_clarify_prompts[clarify_id] = (self_feishu, state)
 
             if card_msg_id:
-                _register_gateway_card(card_msg_id, chat_id=chat_id, card_id=None, category="clarify", card=card)
+                _register_gateway_card(
+                    card_msg_id, chat_id=chat_id, card_id=None, category="clarify", card=card,
+                    reply_to=reply_to, reply_in_thread=reply_in_thread,
+                )
 
             try:
                 from tools.clarify_gateway import mark_awaiting_text

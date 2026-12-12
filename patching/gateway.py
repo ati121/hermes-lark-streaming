@@ -8,6 +8,7 @@ import uuid
 from typing import Any, Callable
 
 from .. import __version__
+from ..config import hermes_home
 from ..state.phase import TERMINAL_PHASES
 from . import (
     _cron_delivery_ctx,
@@ -218,7 +219,8 @@ def _wrap_handle_message_with_agent(orig: Callable) -> Callable:
     async def wrapper(self, event, source, *args, **kwargs):
         mid = getattr(event, "message_id", None) or getattr(event, "reply_to_message_id", None)
         anchor_id = self._reply_anchor_for_event(event)
-        if getattr(event, "internal", False) or not mid:
+        standalone = getattr(event, "internal", False) or not mid
+        if standalone:
             # Internal wakes carry producer identities, not platform reply
             # targets. Recovery events can also lack an id. Give both a local
             # lifecycle id so creation sends a standalone streaming card.
@@ -250,6 +252,8 @@ def _wrap_handle_message_with_agent(orig: Callable) -> Callable:
             "message_id": mid,
             "chat_id": chat_id,
             "anchor_id": anchor_id,
+            "standalone": standalone,
+            "profile_home": hermes_home(),
             "event_message_id": "",  # filled by _wrap_run_agent
             "card_sent": False,
             "_msg_start_time": time.monotonic(),  # 自计时：替代无法获取的 _response_time 局部变量
@@ -501,8 +505,9 @@ def _wrap_run_agent(orig: Callable) -> Callable:
                 _saved_parent_ctx = dict(ctx)  # Save a copy for restoration after orig()
                 ctx = {
                     "message_id": effective_event_message_id,
-                    "chat_id": ctx.get("chat_id", ""),
-                    "anchor_id": ctx.get("anchor_id"),
+                    "chat_id": getattr(source, "chat_id", None) or ctx.get("chat_id", ""),
+                    "anchor_id": effective_event_message_id,
+                    "profile_home": hermes_home(),
                     "event_message_id": effective_event_message_id,
                     "card_sent": False,
                     "_msg_start_time": time.monotonic(),
@@ -673,7 +678,18 @@ def _wrap_run_conversation(orig: Callable) -> Callable:
         if _has_persist_ts:
             call_kwargs["persist_user_timestamp"] = persist_user_timestamp
         call_kwargs.update(kwargs)
-        return orig(self, user_message, **call_kwargs)
+        if _msg_ctx.get() is not None or getattr(self, "_persist_disabled", False):
+            return orig(self, user_message, **call_kwargs)
+        session_id = str(getattr(self, "session_id", None) or "")
+        with _session_contexts_lock:
+            registered = _session_contexts.get(session_id)
+        if not registered or registered.get("profile_home") != hermes_home():
+            return orig(self, user_message, **call_kwargs)
+        token = _msg_ctx.set(registered)
+        try:
+            return orig(self, user_message, **call_kwargs)
+        finally:
+            _msg_ctx.reset(token)
 
     return wrapper
 
@@ -697,6 +713,7 @@ def _wrap_run_background_task(orig: Callable) -> Callable:
             "message_id": task_id,
             "chat_id": chat_id,
             "anchor_id": None,  # No reply anchor for background tasks
+            "standalone": True,
             "event_message_id": task_id,  # Use task_id so callbacks find a valid eid
             "card_sent": False,
             "_msg_start_time": time.monotonic(),

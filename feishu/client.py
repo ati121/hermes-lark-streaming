@@ -729,12 +729,17 @@ class FeishuClient:
         )
         return await self._create_message("send_text_to_chat", request)
 
-    async def reply_card(self, message_id: str, card: dict[str, Any]) -> str:
+    async def reply_card(
+        self, message_id: str, card: dict[str, Any], *, reply_in_thread: bool = False,
+    ) -> str:
         """回复消息，返回 message_id."""
+        body = ReplyMessageRequestBody.builder().msg_type("interactive").content(await self._card_json(card))
+        if reply_in_thread:
+            body.reply_in_thread(True)
         request = (
             ReplyMessageRequest.builder()
             .message_id(message_id)
-            .request_body(ReplyMessageRequestBody.builder().msg_type("interactive").content(await self._card_json(card)).build())
+            .request_body(body.build())
             .build()
         )
         return await self._reply_message("reply_card", request)

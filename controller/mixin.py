@@ -16,7 +16,7 @@ from ..cardkit import (
 )
 from ..cardkit.budget import card_fits
 from ..cardkit.special import _GATEWAY_STATUS_ELEMENT_ID
-from ..feishu import MessageDeliveryUncertain
+from ..feishu import FeishuAPIError, MessageDeliveryUncertain
 
 # ── Phase constants — single source of truth ─────────────────────────
 from ..state.phase import (
@@ -61,6 +61,23 @@ class PartialCardDelivery(RuntimeError):
         self.remaining = remaining
 
 
+async def send_static_card(
+    client: FeishuClient, chat_id: str, card: dict, *, reply_to: str | None, reply_in_thread: bool,
+) -> str:
+    """Keep topic replies in their topic; only a confirmed missing flat anchor may fall back."""
+    if reply_to:
+        if reply_in_thread:
+            return await client.reply_card(reply_to, card, reply_in_thread=True)
+        try:
+            return await client.reply_card(reply_to, card)
+        except MessageDeliveryUncertain:
+            raise
+        except FeishuAPIError as exc:
+            if exc.code not in (230011, 231003):
+                raise
+    return await client.send_card_to_chat(chat_id, card)
+
+
 class ControllerMixin:
     """异步卡片 API 操作 — 由 StreamCardController 继承."""
 
@@ -71,7 +88,7 @@ class ControllerMixin:
 
     def _remember_gateway_card(
         self, card_msg_id: str, chat_id: str, card: dict, category: str,
-        *, continuation_ids: list[str],
+        *, continuation_ids: list[str], reply_to: str | None, reply_in_thread: bool,
     ) -> None:
         """Keep the sent payload for status edits without risking a second send."""
         try:
@@ -79,19 +96,24 @@ class ControllerMixin:
 
             _register_gateway_card(
                 card_msg_id, chat_id=chat_id, card_id=None, category=category,
-                card=card, continuation_ids=continuation_ids,
+                card=card, continuation_ids=continuation_ids, reply_to=reply_to, reply_in_thread=reply_in_thread,
             )
         except Exception:
             _logger.debug("gateway card snapshot unavailable", exc_info=True)
 
-    async def _send_static_pages(self, chat_id: str, pages: list[tuple[str, dict]]) -> list[str]:
+    async def _send_static_pages(
+        self, chat_id: str, pages: list[tuple[str, dict]], *,
+        reply_to: str | None = None, reply_in_thread: bool = False,
+    ) -> list[str]:
         assert self._client is not None
         sent: list[str] = []
         for index, (_, card) in enumerate(pages):
             try:
                 if not card_fits(card):
                     raise ValueError("static card page exceeds the card budget")
-                sent.append(await self._client.send_card_to_chat(chat_id, card))
+                sent.append(await send_static_card(
+                    self._client, chat_id, card, reply_to=reply_to, reply_in_thread=reply_in_thread,
+                ))
             except MessageDeliveryUncertain:
                 raise
             except Exception as exc:
@@ -111,14 +133,19 @@ class ControllerMixin:
         content: str,
         *,
         category: str = "",
+        reply_to: str | None = None,
+        reply_in_thread: bool = False,
     ) -> tuple[str | None, str | None]:
         """Send a gateway-internal message as a card."""
         try:
             await self._ensure_init()
             pages = build_gateway_cards(content, category=category)
-            card_msg_id, *continuation_ids = await self._send_static_pages(chat_id, pages)
+            card_msg_id, *continuation_ids = await self._send_static_pages(
+                chat_id, pages, reply_to=reply_to, reply_in_thread=reply_in_thread,
+            )
             self._remember_gateway_card(
                 card_msg_id, chat_id, pages[0][1], category, continuation_ids=continuation_ids,
+                reply_to=reply_to, reply_in_thread=reply_in_thread,
             )
             _logger.info(
                 "gateway card delivered: chat=%s category=%s card_msg_id=%s "
@@ -189,7 +216,10 @@ class ControllerMixin:
                     if i < len(siblings):
                         await self._update_gateway_card(page, card_id=None, card_msg_id=siblings[i])
                     else:
-                        siblings.append(await self._client.send_card_to_chat(chat_id, page))
+                        siblings.append(await send_static_card(
+                            self._client, chat_id, page, reply_to=info.get("reply_to"),
+                            reply_in_thread=info.get("reply_in_thread", False),
+                        ))
                 while len(siblings) > wanted_siblings:
                     assert delete_message is not None
                     if not await delete_message(chat_id, siblings[-1]):
