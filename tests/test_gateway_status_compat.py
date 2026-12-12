@@ -200,12 +200,12 @@ async def test_prebound_official_callback_observes_patch_and_tracks_native_recei
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("metadata", "expected"), [
-    (None, "om_redirect"),
-    ({"opaque": "keep"}, "om_redirect"),
+    (None, None),
+    ({"opaque": "keep"}, None),
     ({"reply_to_message_id": "om_explicit"}, "om_explicit"),
     ({"thread_id": "topic"}, None),
 ])
-async def test_official_status_callback_targets_the_card_without_mutating_metadata(host_status, metadata, expected):
+async def test_official_status_callback_only_uses_explicit_routing(host_status, metadata, expected):
     assert P._patch_gateway_status()
     host_status.ctx._status_thread_metadata = metadata
     before = metadata.copy() if metadata else None

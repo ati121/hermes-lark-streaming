@@ -107,15 +107,15 @@ async def test_ordinary_reply_keeps_existing_card_deduplication(
     ("card_ready", "card_sent"),
     [(False, False), (True, False), (False, True), (True, True)],
 )
+@pytest.mark.parametrize("metadata", [None, {"thread_id": "thread", "routing": {"opaque": "keep"}}])
 async def test_status_send_reaches_transport_before_and_after_card_creation(
-    indicator_delivery, card_ready, card_sent,
+    indicator_delivery, card_ready, card_sent, metadata,
 ):
     delivery = indicator_delivery
     delivery.session.card_msg_id = "om_streaming_card" if card_ready else None
     delivery.ctx["card_sent"] = card_sent
     before = delivery.ctx.copy()
     content = "👁️ Hindsight\nMemory recall completed"
-    metadata = {"thread_id": "thread", "routing": {"opaque": "keep"}}
     status_send = _wrap_gateway_status_send(_host_status_send)
 
     result = await status_send(delivery.adapter, "chat", "memory_recall", content, metadata)
@@ -128,13 +128,14 @@ async def test_status_send_reaches_transport_before_and_after_card_creation(
     assert delivery.original_send.await_args.kwargs["metadata"] is metadata
     assert delivery.ctx == before
     assert delivery.gateway_cards == {}
+    delivery.controller._get_session_for_delivery.assert_not_called()
     delivery.controller._do_gateway_deliver.assert_not_awaited()
     assert _gateway_status_ctx.get() is False
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("anchor", [None, "om_explicit"])
-async def test_status_preserves_explicit_target_or_replies_before_creation(indicator_delivery, anchor):
+async def test_status_preserves_only_explicit_reply_before_card_creation(indicator_delivery, anchor):
     delivery = indicator_delivery
     token = _gateway_status_ctx.set(True)
     try:
@@ -142,22 +143,22 @@ async def test_status_preserves_explicit_target_or_replies_before_creation(indic
     finally:
         _gateway_status_ctx.reset(token)
     assert result is delivery.delivered
-    assert delivery.original_send.await_args.kwargs["reply_to"] == (anchor or "om_question")
+    assert delivery.original_send.await_args.kwargs["reply_to"] == anchor
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("message_id", "standalone", "expected"), [
-    ("om_question", False, "om_question"),
-    ("om_task", True, None),
-    ("hls-recovery-test", False, None),
-    ("om_question-cont-1", False, None),
+@pytest.mark.parametrize(("message_id", "standalone"), [
+    ("om_question", False),
+    ("om_task", True),
+    ("hls-recovery-test", False),
+    ("om_question-cont-1", False),
 ])
-async def test_missing_session_falls_back_only_to_real_user_message(indicator_delivery, message_id, standalone, expected):
+async def test_status_never_quotes_context_when_session_is_missing(indicator_delivery, message_id, standalone):
     delivery = indicator_delivery
     delivery.controller._get_session_for_delivery.return_value = None
     delivery.ctx.update(event_message_id=message_id, standalone=standalone)
     await _wrap_gateway_status_send(_host_status_send)(delivery.adapter, "chat", "lifecycle", "notice", None)
-    assert delivery.original_send.await_args.kwargs["reply_to"] == expected
+    assert delivery.original_send.await_args.kwargs["reply_to"] is None
 
 
 @pytest.mark.asyncio
@@ -171,6 +172,7 @@ async def test_worker_without_inherited_context_schedules_status_for_registered_
     })
 
     def conversation(agent, user_message, **kwargs):
+        assert _msg_ctx.get()["event_message_id"] == "om_question"
         status = _wrap_gateway_status_send(_host_status_send)(delivery.adapter, "chat", "lifecycle", "notice", None)
         return asyncio.run_coroutine_threadsafe(status, loop).result(timeout=3)
 
@@ -182,7 +184,7 @@ async def test_worker_without_inherited_context_schedules_status_for_registered_
     result = await loop.run_in_executor(None, contextvars.Context().run, worker)
     assert result is delivery.delivered
     delivery.original_send.assert_awaited_once_with(
-        delivery.adapter, "chat", "notice", reply_to="om_question", metadata=None,
+        delivery.adapter, "chat", "notice", reply_to=None, metadata=None,
     )
 
 
@@ -477,7 +479,7 @@ async def test_status_scope_is_shared_across_profile_plugin_copies(monkeypatch):
             )
             assert result is delivered
             original_send.assert_awaited_once_with(
-                adapter, "chat", "👁️ Hindsight", reply_to="om_profile_b", metadata=None,
+                adapter, "chat", "👁️ Hindsight", reply_to=None, metadata=None,
             )
             await adapter.send("chat", "final answer")
             original_send.assert_awaited_once()

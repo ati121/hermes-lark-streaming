@@ -151,7 +151,7 @@ def _wrap_feishu_adapter_send(orig_send: Callable) -> Callable:
         if _gateway_status_ctx.get():
             routing = metadata if isinstance(metadata, dict) else {}
             if not reply_to and not routing.get("thread_id"):
-                reply_to = routing.get("reply_to_message_id") or _turn_reply_anchor(chat_id)
+                reply_to = routing.get("reply_to_message_id")
             return await orig_send(self_feishu, chat_id, content, reply_to=reply_to, metadata=metadata, **kwargs)
 
         from ..controller.mixin import PartialCardDelivery

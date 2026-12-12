@@ -44,12 +44,10 @@ the real successful receipt's `message_id` to track progress-message cleanup.
 
 The card plugin wraps this dedicated coroutine with a task-local status marker.
 The Feishu send interceptor sees that marker before answer suppression. In a
-DM or ordinary group chat, Feishu reads `reply_to_message_id` only when a
-`thread_id` is present, so a flat reply needs an explicit `reply_to`. The
-interceptor preserves explicit targets and native topic routing. Otherwise it
-uses the supplied `reply_to_message_id` or the current card's reply target,
-following busy-turn continuations. It never guesses from the latest message in
-the chat or uses a background task or recovery ID as a reply target.
+DM or ordinary group chat, status notices do not inherit the answer card's
+reply target: a second reply would repeat the quoted user message in Feishu.
+Only an explicit `reply_to` or `reply_to_message_id` requests a flat reply.
+Existing topic routing stays with the native adapter.
 
 The status is still a separate native message, not an element of the answer
 card. The interceptor preserves metadata, return values and exceptions. The
@@ -80,7 +78,7 @@ These checks do not make Hindsight service requests or send Feishu messages.
 After updating and restarting the gateway, a live check can use a question about
 already stored memory with `auto_recall=true` and `recall_indicator=true`.
 Observe a turn that actually receives recalled context; the default background
-prefetch can require a following turn. In a DM verify that the status and the
-answer card both quote the same user message, not that the two messages are
-adjacent. The icon's visibility alone does not establish whether a retain
-operation has completed.
+prefetch can require a following turn. In a DM verify that the answer card
+quotes the user message and the default status does not repeat the quote.
+Separate messages are not guaranteed to stay adjacent. The icon's visibility
+alone does not establish whether a retain operation has completed.

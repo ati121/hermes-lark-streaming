@@ -4,6 +4,24 @@ This public changelog intentionally omits deployment topology, private service
 identifiers, production log excerpts, credentials, and environment-specific
 filesystem paths.
 
+## v1.71 (2026-12-13, personal fork)
+
+### Fixed — duplicate quotes on Feishu status messages
+
+- Hindsight and other native status notices no longer automatically quote the
+  user's message a second time in DMs and ordinary group chats. The main
+  streaming card keeps its reply, even after an interruption.
+- Explicit reply targets and topic routing still take precedence. Status
+  notices remain separate messages so Hermes can edit or remove them. Feishu
+  may display intervening messages between a card and its status.
+
+### Validation
+
+- Full default suite: **2,399 passed**. Regression checks cover status delivery
+  before and after card creation, worker handoff and repeated interruptions.
+- Offline Feishu adapter checks confirmed standalone notices by default and
+  preserved explicit replies and topic routing. No live messages were sent.
+
 ## v1.70 (2026-12-13, personal fork)
 
 ### Fixed — Feishu reply targets for status messages and cards
