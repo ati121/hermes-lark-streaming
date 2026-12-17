@@ -439,7 +439,7 @@ class TestLastToolNames:
     def test_reports_running_tool(self) -> None:
         t = ToolUseTracker()
         t.record_start("terminal", "ls -la")
-        assert t.last_tool_names == ("Terminal", "终端命令")
+        assert t.last_tool_names == ("Browse directory", "浏览目录")
 
     def test_persists_after_completion(self) -> None:
         """A 1s terminal call used to blink and vanish; now it stays put."""
@@ -887,7 +887,7 @@ class TestSyncLoadingLabel:
         # Same animation either way; what changed is that the plain row now
         # carries its own emoji again.
         assert _spinner_icon(partial)["img_key"] == "img_v3_02vb_496bec09-4b43-4773-ad6b-0cdd103cd2bg"
-        assert "🖥️" in _row_text(partial)["i18n_content"]["zh_cn"]
+        assert "📂 浏览目录" in _row_text(partial)["i18n_content"]["zh_cn"]
         assert session._loading_brand is None
 
     def test_skips_after_loading_element_deleted(self) -> None:
@@ -1017,9 +1017,10 @@ class TestTerminalProgramAliases:
         assert _tool_display_names("terminal", command) == ("smart-search", "smart-search")
         assert _tool_emoji("terminal", command) == "🔍"
 
+    def test_search_term_is_not_a_program(self) -> None:
+        assert _tool_display_names("terminal", "grep smart-search notes.txt")[1] == "搜索内容 · notes.txt"
+
     @pytest.mark.parametrize("command", [
-        "ls -la",
-        "grep smart-search notes.txt",       # 只是参数，不是程序
         "echo hi | smart-search-helper x",   # 名字不完全匹配
         "",
     ])
@@ -1046,8 +1047,8 @@ class TestTerminalProgramAliases:
         assert tracker.last_tool_names == ("smart-search", "smart-search")
         assert tracker.last_tool_emoji == "🔍"
         tracker.record_start("terminal", "ls -la")
-        assert tracker.last_tool_names == ("Terminal", "终端命令")
-        assert tracker.last_tool_emoji == "🖥️"
+        assert tracker.last_tool_names == ("Browse directory", "浏览目录")
+        assert tracker.last_tool_emoji == "📂"
 
     def test_row_renders_search_emoji_outside_bold(self) -> None:
         tracker = ToolUseTracker()
@@ -1177,9 +1178,7 @@ class TestTerminalProgramAliases:
         assert _tool_emoji("terminal", command) == "🎨"
 
     @pytest.mark.parametrize("command", [
-        "ls -l /opt/x/cache/images/a.png",          # image 只在参数路径里
         "cat << EOF > /tmp/x.py\nimport image\nEOF",
-        "cat gpt_image_gen.py",
         'echo "python gpt_image_gen.py a cat"',
         'echo "example:\npython gpt_image_gen.py a-cat"',
         "# example; python gpt_image_gen.py cat",
@@ -1192,6 +1191,8 @@ class TestTerminalProgramAliases:
         assert _tool_emoji("terminal", command) == "🖥️"
 
     @pytest.mark.parametrize("command,expected_zh,expected_emoji", [
+        ("ls -l /opt/x/cache/images/a.png", "浏览目录 · a.png", "📂"),
+        ("cat gpt_image_gen.py", "读取文件 · gpt_image_gen.py", "📖"),
         ("python3 -m pip install imageio", "Pip 包管理", "📦"),
         ('/opt/hermes/.venv/bin/python -c "print(1)"', "Python 代码", "🐍"),
         ("docker logs octopus | grep -i images/generations", "Docker · logs", "🐳"),
@@ -1282,15 +1283,17 @@ class TestToolArgsBeatTruncatedPreview:
         tracker = ToolUseTracker()
         tracker.record_start("terminal", "gh api xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...", args={"command": cmd})
         detail = tracker.build_display_steps()[0]["detail"]
-        assert len(detail) <= 80 and detail.endswith("...") and "\n" not in detail
+        assert len(detail) == 120 and detail.endswith("...") and "\n" not in detail
+        assert tracker.build_display_steps()[0]["full_detail"] == cmd
 
-    def test_plain_command_keeps_the_preview_as_detail(self) -> None:
-        """没命中别名的普通命令仍显示 Hermes 给的预览（保持原有行为）."""
+    def test_plain_command_uses_full_arguments_when_available(self) -> None:
+        """浏览目录时用完整命令恢复被裁掉的文件名。"""
         tracker = ToolUseTracker()
         tracker.record_start("terminal", "ls -l imag...", args={"command": "ls -l /opt/data/.hermes/profiles/image/cache/images/x.png"})
         step = tracker.build_display_steps()[0]
-        assert step["title_zh"].startswith("终端命令")
-        assert step["detail"] == "ls -l imag..."
+        assert step["title_zh"] == "浏览目录 · x.png"
+        assert step["detail"] == "ls -l x.png"
+        assert step["full_detail"].endswith("/cache/images/x.png")
 
     def test_non_dict_args_are_ignored(self) -> None:
         tracker = ToolUseTracker()

@@ -1034,7 +1034,7 @@ def _wrap_handle_card_action_event(original_method: Callable) -> Callable:
 
         # 老大 2026-09-20: 思考块「展开全部 / 收起」按钮
         _hls_action = action_value.get("hls_action") if isinstance(action_value, dict) else None
-        if _hls_action == "reasoning_toggle":
+        if _hls_action in ("reasoning_toggle", "tool_page"):
             try:
                 from ..controller import get_controller
                 _ctrl = get_controller()
@@ -1045,11 +1045,22 @@ def _wrap_handle_card_action_event(original_method: Callable) -> Callable:
                     if isinstance(_v, str) and _v:
                         _mid = _v
                         break
+                if _hls_action == "tool_page":
+                    # Feishu can round-trip action numbers as strings. Never take
+                    # the destination message ID or any display text from value.
+                    try:
+                        cursor = int(str(action_value["cursor"]))
+                        detail = int(str(action_value.get("detail", -1)))
+                    except (KeyError, ValueError):
+                        return
+                    if _mid:
+                        await _ctrl.on_tool_page(card_msg_id=_mid, cursor=cursor, detail=detail)
+                    return
                 _expand = _coerce_action_bool(action_value.get("expanded"), default=True)
                 await _ctrl.on_reasoning_toggle(card_msg_id=_mid, expanded=_expand)
                 _logger.info("HLS: reasoning toggle action card_msg=%s expanded=%s", (_mid or "?")[:12], _expand)
             except Exception:
-                _logger.warning("HLS: reasoning toggle action failed", exc_info=True)
+                _logger.warning("HLS: card action %s failed", _hls_action, exc_info=True)
             return  # suppress /card synthetic command generation
         clarify_action = (
             action_value.get("hermes_clarify_action")

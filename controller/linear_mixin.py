@@ -28,6 +28,7 @@ from ..cardkit import (
     paginate_card,
 )
 from ..cardkit.budget import CARD_BUDGET_BYTES, card_fits, json_size, text_prefix
+from ..cardkit.history import PanelHistory, history_reserve, navigable
 from ..cardkit.md import (
     MAX_MARKDOWN_COMPONENT_TABLES,
     _downgrade_tables,
@@ -407,6 +408,7 @@ class UnifiedControllerMixin:
         show_reasoning: bool | None = None,
         active_tool: tuple[str, str] | None = None,
         for_streaming: bool = True,
+        steps: list[dict] | None = None,
     ) -> dict[str, Any]:
         """Single entry point for every panel the linear path renders.
 
@@ -417,23 +419,34 @@ class UnifiedControllerMixin:
         differently means a flush can visibly undo a seal, so the defaults
         live here and callers only override what genuinely differs.
         """
+        if steps is None:
+            steps = session.tool_use.build_display_steps()
+        current = state.current_reasoning_text if current_reasoning_text is None else current_reasoning_text
+        show = self._cfg.show_reasoning if show_reasoning is None else show_reasoning
+        history = PanelHistory(
+            steps, state.reasoning_rounds if show else [], current if show else "", state.panel_events,
+            self._cfg.max_tool_steps, self._cfg.max_reasoning_rounds, session.text_sizes,
+        )
         panel = build_unified_panel(
             reasoning_rounds=state.reasoning_rounds,
-            current_reasoning_text=(
-                state.current_reasoning_text
-                if current_reasoning_text is None else current_reasoning_text
-            ),
-            tool_steps=session.tool_use.build_display_steps(),
+            current_reasoning_text=current,
+            tool_steps=steps,
             tool_elapsed_ms=session.tool_use.elapsed_ms,
             total_elapsed_ms=0.0 if total_elapsed_ms is None else total_elapsed_ms,
-            show_reasoning=self._cfg.show_reasoning if show_reasoning is None else show_reasoning,
-            expanded=self._cfg.streaming_panel_expanded if expanded is None else expanded,
+            show_reasoning=show,
+            expanded=state.panel_view is not None or (self._cfg.streaming_panel_expanded if expanded is None else expanded),
             panel_events=state.panel_events,
             max_tool_steps=self._cfg.max_tool_steps,
             max_reasoning_rounds=self._cfg.max_reasoning_rounds,
             text_sizes=session.text_sizes,
             active_tool=self._active_tool_for_header(session) if active_tool is None else active_tool,
+            history=history, view=state.panel_view,
         )
+        if not for_streaming:
+            state.final_panel_snapshot = None
+            if navigable(panel):
+                history.prepare_snapshot()
+                state.final_panel_snapshot = (history, panel)
         if for_streaming:
             if not session.interactive_mode:
                 # A native card's single live answer component can occupy four
@@ -493,7 +506,7 @@ class UnifiedControllerMixin:
                 show_reasoning=self._cfg.show_reasoning if native else False,
                 expanded=self._cfg.panel_expanded if final else None,
                 active_tool=None,
-                for_streaming=not final,
+                for_streaming=not final, steps=_tool_steps,
             ))
 
         if state is not None and state.answer_text:
@@ -1756,7 +1769,10 @@ class UnifiedControllerMixin:
             seal_summary = _build_seal_summary(state)
             # Inserts can coexist briefly with loading rows that the tail of
             # the batch deletes. Reserve extra component space for those rows.
-            if session._native_requires_replace or not card_fits(final_card, element_limit=185):
+            extra_bytes, extra_tags = history_reserve(final_card["body"]["elements"])
+            if session._native_requires_replace or not card_fits(
+                final_card, byte_limit=CARD_BUDGET_BYTES - extra_bytes, element_limit=185 - extra_tags,
+            ):
                 return await self._replace_native_seal(session, final_card, seal_summary)
 
             seal_actions = self._build_seal_actions(
@@ -2038,6 +2054,14 @@ class UnifiedControllerMixin:
         )
 
         if seal_ok:
+            if session.card_msg_id and state and state.final_panel_snapshot:
+                history, panel = state.final_panel_snapshot
+                snapshots = self._rsn_map()
+                snapshots[session.card_msg_id] = {
+                    "card_msg_id": session.card_msg_id, "card_id": session.card_id,
+                    "seq": session.sequence, "history": history, "panel": panel,
+                }
+                self._trim_rsn_map(snapshots)
             # v1.3.4 fix (P1): 如果会话已被 on_aborted 标记为 ABORTED，
             if session._was_aborted:
                 session.state = ABORTED

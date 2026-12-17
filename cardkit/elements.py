@@ -6,7 +6,7 @@ import math
 import re
 import unicodedata
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .budget import card_fits, count_elements, json_size, text_prefix
 from .i18n import _T, _i18n, _t
@@ -18,6 +18,9 @@ from .md import (
     _longest_backtick_run,
     _open_fence_at_end,
 )
+
+if TYPE_CHECKING:
+    from .history import PanelHistory, PanelView
 
 __all__ = [
     'STREAMING_ELEMENT_ID',
@@ -265,6 +268,12 @@ def enforce_element_limit(
     if panel is None:
         return card
 
+    from .history import navigable
+
+    if navigable(panel):
+        # paginate_card will move the answer overflow to another page. Never
+        # remove individual components from an already paged timeline.
+        return card
     children: list[dict] = panel.get("elements", [])
     if len(children) <= 1:
         return card
@@ -984,9 +993,11 @@ def build_unified_panel(
     max_reasoning_rounds: int = 20,
     text_sizes: Mapping[str, Any] | None = None,
     active_tool: tuple[str, str] | None = None,
+    history: PanelHistory | None = None,
+    view: PanelView | None = None,
 ) -> dict:
-    """Build full unified panel. Thin assembler over _panel_title_el/children."""
-    children = build_panel_children(
+    """Only callback-enabled cards can page through the retained timeline."""
+    children = [] if history is not None else build_panel_children(
         reasoning_rounds=reasoning_rounds,
         current_reasoning_text=current_reasoning_text,
         tool_steps=tool_steps,
@@ -1010,7 +1021,7 @@ def build_unified_panel(
         elements=children,
     )
     panel["element_id"] = element_id or UNIFIED_PANEL_ELEMENT_ID
-    return panel
+    return history.render(panel, view) if history is not None else panel
 
 def _build_tool_step_elements(
     step: dict,

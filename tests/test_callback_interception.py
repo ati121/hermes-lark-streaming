@@ -832,6 +832,23 @@ class TestToolArgsForwarding:
             assert kwargs["status"] == "error"
             assert kwargs["detail"] == "boom"
 
+    def test_terminal_error_retains_exit_code_and_output_tail_before_clipping(self):
+        import json
+
+        mock_ctrl = _make_mock_ctrl()
+        with patch("hermes_lark_streaming.patching.hooks.get_controller", return_value=mock_ctrl):
+            _set_msg_ctx()
+            agent = FakeAgent()
+            _maybe_wrap_callbacks(agent)
+            data = {"output": "x" * 16000 + "\nlast line", "exit_code": 17, "stderr": "a\nb", "error": "failed"}
+            for result in (data, json.dumps(data)):
+                agent.tool_progress_callback("tool.completed", "terminal", None, None, is_error=True, result=result)
+                kwargs = mock_ctrl.on_tool_update.call_args.kwargs
+                detail = kwargs["detail"]
+                assert kwargs["status"] == "error"
+                assert detail.startswith("退出码: 17") and detail.endswith("last line")
+                assert "failed" in detail and "a\nb" in detail and len(detail) < 1200
+
     def test_tool_completed_keeps_preview_for_other_tools(self):
         mock_ctrl = _make_mock_ctrl()
         with patch("hermes_lark_streaming.patching.hooks.get_controller", return_value=mock_ctrl):

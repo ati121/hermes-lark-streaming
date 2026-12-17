@@ -1430,6 +1430,21 @@ class TestReasoningToggleAction:
         assert _coerce_action_bool(raw, default=True) is expected
 
     @pytest.mark.asyncio
+    async def test_tool_page_uses_event_context_and_suppresses_original(self) -> None:
+        from hermes_lark_streaming.patching import _wrap_handle_card_action_event
+
+        original = AsyncMock()
+        wrapped = _wrap_handle_card_action_event(original)
+        ctrl = MagicMock()
+        ctrl.on_tool_page = AsyncMock()
+        with patch("hermes_lark_streaming.controller.get_controller", return_value=ctrl):
+            value = {"hls_action": "tool_page", "cursor": "-4", "detail": "2", "card_msg_id": "other"}
+            await wrapped(MagicMock(), self._data(value))
+            await wrapped(MagicMock(), self._data({**value, "cursor": "bad"}))
+        ctrl.on_tool_page.assert_awaited_once_with(card_msg_id="om_toggle", cursor=-4, detail=2)
+        original.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_toggle_routes_to_controller_and_suppresses_original(self) -> None:
         from hermes_lark_streaming.patching import _wrap_handle_card_action_event
 

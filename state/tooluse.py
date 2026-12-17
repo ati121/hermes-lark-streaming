@@ -35,6 +35,7 @@ from functools import lru_cache
 from typing import Any
 
 from ..cardkit.md import _longest_backtick_run
+from .terminal_files import file_operation
 
 
 @dataclass
@@ -54,6 +55,7 @@ class ToolStep:
     # identify a script by name or a Viking URI by prefix.
     args: dict[str, Any] | None = None
     passive: bool = False  # Completed preparation records never own the spinner.
+    display_detail: tuple[str, str] | None = None  # Immutable started arguments, formatted once.
 
 @dataclass
 class ToolSession:
@@ -119,7 +121,7 @@ def _redact_paths(text: str) -> str:
     """命令中路径只保留 basename."""
     return re.sub(
         r'(^|[\s=\'"()])([~./][^\s\'"()]+)',
-        lambda m: f"{m.group(1)}{os.path.basename(m.group(2))}",
+        lambda m: f"{m.group(1)}{_basename_only(m.group(2))}",
         text,
     )
 
@@ -587,42 +589,21 @@ def _resolve_var_token(token: str, variables: dict[str, str]) -> str:
     return value.split()[0]
 
 
-def _command_invocations(command: str) -> list[tuple[list[str], list[str]]]:
-    """``(leading_tokens, remaining_tokens)`` for each segment of a shell command.
-
-    ``leading_tokens`` is ``[program]`` or ``[interpreter, script]``: for
-    ``python3 /x/zimage_gen.py "p"`` the script is what identifies the call.
-    ``remaining_tokens`` are the arguments after those leading tokens, which
-    is what tells a local ``gh --version`` from a GitHub request.
-    Variable references are resolved against the assignments on the same line.
-    """
-    invocations: list[tuple[list[str], list[str]]] = []
-    variables = _shell_variables(command)
-    for segment in _COMMAND_SEGMENT_RE.split(command or ""):
-        tokens = [t.strip("'\"") for t in segment.split()]
-        tokens = [t for t in tokens if t]
-        i = 0
-        while i < len(tokens) and (_ENV_ASSIGN_RE.match(tokens[i]) or tokens[i].startswith("-")
-                                   or os.path.basename(tokens[i].replace("\\", "/")).lower() in _COMMAND_WRAPPERS):
-            i += 1
-        if i >= len(tokens):
-            continue
-        base = os.path.basename(_resolve_var_token(tokens[i], variables).replace("\\", "/"))
-        if not base:
-            continue
-        entry = [base]
-        i += 1
-        if _SCRIPT_INTERPRETER_RE.match(base) and i < len(tokens) and not tokens[i].startswith("-"):
-            script = os.path.basename(_resolve_var_token(tokens[i], variables).replace("\\", "/"))
-            if script:
-                entry.append(script)
-                i += 1
-        invocations.append((entry, tokens[i:]))
-    return invocations
-
-
-def _lookup_terminal_program(basename: str) -> tuple[str, str, str] | None:
-    return _TERMINAL_PROGRAM_SPECS.get(basename.lower())
+def _listed_program_spec(
+    raw_prog: str, rest: list[str], variables: dict[str, str],
+) -> tuple[list[str], tuple[str, str, str]] | None:
+    """Use the same shell tokens for branded tools as for ordinary commands."""
+    entry = [raw_prog]
+    if _SCRIPT_INTERPRETER_RE.fullmatch(raw_prog) and rest and not rest[0].startswith("-"):
+        entry.append(os.path.basename(_resolve_var_token(rest[0], variables).replace("\\", "/")))
+        rest = rest[1:]
+    program = entry[-1].lower().removesuffix(".exe")
+    if program in _PARSEHUB_PROGRAMS:
+        return entry, _parsehub_spec(rest)
+    spec = _TERMINAL_PROGRAM_SPECS.get(program)
+    if spec is None or (program == "gh" and _gh_is_local_only(rest)):
+        return None
+    return entry, spec
 
 
 def _image_command_segments(command: str) -> list[list[str]]:
@@ -811,7 +792,7 @@ def _terminal_image_spec(command: str) -> tuple[list[str], tuple[str, str, str]]
 # Shell boilerplate segments that set up environment/directory before the real
 # work begins; skip them when deciding which program represents the command.
 _TERMINAL_PREFIX_SEGMENTS = frozenset({
-    "cd", "export", "set", "unset", "umask", "ulimit", "source", ".", "pushd", "popd",
+    "export", "set", "unset", "umask", "ulimit", "source", ".", "pushd", "popd",
 })
 # Control-flow keywords / function definitions whose body may not execute.
 _SHELL_CONTROL_KEYWORDS = frozenset({
@@ -831,6 +812,21 @@ _SAFE_SUBCMD_RE = re.compile(r"^[a-z][a-z0-9-]{0,20}$")
 
 # Simple program -> (zh, en, emoji) mapping for common non-wrapper CLI tools.
 _TERMINAL_SIMPLE_SPECS: dict[str, tuple[str, str, str]] = {
+    # Local system and text operations. Their arguments are not file names.
+    "pwd": ("查看当前目录", "Working directory", "📍"),
+    "sed": ("文本处理", "Process text", "📝"),
+    "awk": ("文本处理", "Process text", "📝"),
+    "ps": ("查看进程", "List processes", "📊"),
+    "top": ("查看进程", "List processes", "📊"),
+    "htop": ("查看进程", "List processes", "📊"),
+    "kill": ("终止进程", "Stop process", "🛑"),
+    "pkill": ("终止进程", "Stop process", "🛑"),
+    "free": ("查看内存", "Memory usage", "💾"),
+    "uname": ("系统信息", "System information", "🖥️"),
+    "hostname": ("系统信息", "System information", "🖥️"),
+    "date": ("系统时间", "System time", "🕐"),
+    "uptime": ("运行状态", "Uptime", "🕐"),
+    "sleep": ("等待", "Wait", "⏳"),
     # Network speed / probe / diagnostics
     "speedtest": ("网络测速", "Speed test", "📶"),
     "speedtest-cli": ("网络测速", "Speed test", "📶"),
@@ -990,6 +986,8 @@ def _classify_python_call(
             if _is_usable_label_token(mod):
                 return [raw_prog, mod], (f"Python · {mod}", f"Python · {mod}", "🐍")
             return [raw_prog], ("Python", "Python", "🐍")
+        if tok == "-":
+            return [], ("Python · 内联脚本", "Python · Inline script", "🐍")
         if tok == "-c":
             return [raw_prog], ("Python 代码", "Python inline", "🐍")
         if tok.startswith("-"):
@@ -1098,7 +1096,7 @@ def _classify_shell_script(
 
 
 def _classify_segment_tokens(
-    tokens: list[str], variables: dict[str, str], *, depth: int = 0,
+    tokens: list[str], variables: dict[str, str], *, depth: int = 0, heredoc: bool = False,
 ) -> tuple[list[str], tuple[str, str, str]] | None:
     if not tokens or depth > 4:
         return None
@@ -1121,9 +1119,15 @@ def _classify_segment_tokens(
     if not prog or prog in _TERMINAL_PREFIX_SEGMENTS:
         return None
     rest = tokens[i + 1:]
+    if heredoc and prog != "uv" and not _PYTHON_BIN_RE.fullmatch(prog):
+        return None
+    listed = _listed_program_spec(raw_prog, rest, variables)
+    if listed is not None:
+        return listed
 
     if _PYTHON_BIN_RE.fullmatch(prog):
-        return _classify_python_call(raw_prog, rest, variables)
+        # Without an explicit script/module, Python reads the here-document as '-'.
+        return _classify_python_call(raw_prog, [*rest, "-"] if heredoc else rest, variables)
     if prog.endswith(".py") and _is_usable_label_token(raw_prog):
         return [raw_prog], (f"Python · {raw_prog}", f"Python · {raw_prog}", "🐍")
     if prog == "ssh":
@@ -1138,7 +1142,7 @@ def _classify_segment_tokens(
     if prog == "uv":
         if rest and rest[0] == "run" and len(rest) > 1:
             start = _skip_options(rest, 1, _UV_RUN_VALUE_FLAGS)
-            inner = _classify_segment_tokens(rest[start:], variables, depth=depth + 1)
+            inner = _classify_segment_tokens(rest[start:], variables, depth=depth + 1, heredoc=heredoc)
             if inner is not None:
                 return [raw_prog, "run", *inner[0]], inner[1]
         return [raw_prog], ("包管理 · uv", "Package · uv", "📦")
@@ -1159,55 +1163,64 @@ def _classify_segment_tokens(
         return _classify_shell_script(raw_prog, rest, variables)
     if prog.endswith((".sh", ".bash", ".zsh")) and _is_usable_label_token(raw_prog):
         return [raw_prog], (f"脚本 · {raw_prog}", f"Script · {raw_prog}", "📜")
+    operation = file_operation(prog, rest)
+    if operation is not None:
+        # The translated action does not identify the original executable.
+        return [], operation
     simple = _TERMINAL_SIMPLE_SPECS.get(prog)
     if simple is not None:
         return [raw_prog], simple
     return None
 
 
-def _terminal_semantic_spec(command: str, *, depth: int = 0) -> tuple[list[str], tuple[str, str, str]] | None:
-    """Classify everyday terminal commands (python, ssh, speedtest, git, docker…).
+_LOOP_SPEC = ("循环执行", "Loop", "🔄")
+_HEREDOC_START = re.compile(r"<<-?[ \t]*(['\"]?)[A-Za-z_][\w.-]*\1(?=\s|[;|<>]|$)")
+_MORE_COMMANDS = re.compile(r" \+ ([1-9][0-9]{0,5}) commands?\s*$")
 
-    Uses ``_image_command_segments`` so heredocs, command substitutions, quoted
-    strings, comments, and shell control-flow blocks are never misread as real
-    invocations.
-    """
+
+def _terminal_semantic_spec(command: str, *, depth: int = 0) -> tuple[list[str], tuple[str, str, str]] | None:
+    """Classify the outer invocation, never commands embedded in data or loop bodies."""
     if depth > 4:
         return None
+    if re.match(r"\s*(?:for|while|until)\s+\S", command):
+        return [], _LOOP_SPEC
+    heredoc = False
+    if "<<" in command:
+        for part in _SHELL_PART_RE.finditer(command):
+            if part.lastgroup != "unsupported":
+                continue
+            if not _HEREDOC_START.match(command, part.start()):
+                return None
+            # Only the existing, tightly validated cat + generator form may
+            # look past a delimiter. Otherwise discard even a truncated body.
+            if _LITERAL_CAT_HEREDOC_RE.match(command):
+                return _terminal_image_spec(command)
+            command = command[:part.start()]
+            heredoc = True
+            break
     # POSIX shlex would otherwise eat backslashes in unquoted Windows paths.
     command = re.sub(r"(?<!\S)[A-Za-z]:\\[^\s;|&'\"]+", lambda m: m[0].replace("\\", "/"), command)
-    segments = _image_command_segments(command)
+    segments = [tokens for tokens in _image_command_segments(command) if tokens]
     if not segments:
         return None
     for tokens in segments:
-        if tokens and (tokens[0] in _SHELL_CONTROL_KEYWORDS or tokens[0].endswith("()")):
+        if tokens[0] in ("for", "while", "until"):
+            return [], _LOOP_SPEC
+        if tokens[0] in _SHELL_CONTROL_KEYWORDS or tokens[0].endswith("()"):
             return None
+    if not heredoc and any(script in command for script in _IMAGE_SCRIPTS):
+        image = _terminal_image_spec(command)
+        if image is not None:
+            return image
     variables: dict[str, str] = {}
-    for tokens in segments:
-        spec = _classify_segment_tokens(tokens, variables, depth=depth)
+    for index, tokens in enumerate(segments):
+        last = index == len(segments) - 1
+        if tokens[0] == "cd" and not last:
+            continue  # cd is only setup in 'cd /app && python train.py'.
+        spec = _classify_segment_tokens(tokens, variables, depth=depth, heredoc=heredoc and last)
         if spec is not None:
             return spec
     return None
-
-
-def _terminal_program_spec_for_command(command: str) -> tuple[list[str], tuple[str, str, str]] | None:
-    """Resolve a command line to a listed program — split out so it can be cached."""
-    image = _terminal_image_spec(command)
-    if image is not None:
-        return image
-    for entry, rest in _command_invocations(command):
-        # The script (if any) is the more specific name; try it first.
-        for candidate in reversed(entry):
-            program = candidate.lower().removesuffix(".exe")
-            if program in _PARSEHUB_PROGRAMS:
-                return entry, _parsehub_spec(rest)
-            spec = _lookup_terminal_program(program)
-            if spec is None:
-                continue
-            if program == "gh" and _gh_is_local_only(rest):
-                continue
-            return entry, spec
-    return _terminal_semantic_spec(command)
 
 
 @lru_cache(maxsize=512)
@@ -1220,7 +1233,7 @@ def _cached_terminal_program_spec(command: str) -> tuple[tuple[str, ...], tuple[
     45 % of it inside ``shlex``. The command string is the only input that
     affects the result, so caching by it makes repeat renders free.
     """
-    spec = _terminal_program_spec_for_command(command)
+    spec = _terminal_semantic_spec(command)
     if spec is None:
         return None
     entry, resolved = spec
@@ -1241,11 +1254,24 @@ def _terminal_program_spec(name: str | None, detail: str | None, args: dict[str,
     command = _terminal_command_text(name, detail, args)
     if not command:
         return None
+    if merged := _merged_preview(detail):
+        # A later loop or script in a grouped call must not replace its first
+        # operation. A clipped first line still needs the full arguments.
+        first = merged.string[:merged.start()]
+        if command == detail or (command.startswith(first) and re.match(r"[ \t]*(?:[;|\r\n]|&&)", command[len(first):])):
+            command = first
     cached = _cached_terminal_program_spec(command)
     if cached is None:
         return None
     entry, resolved = cached
     return list(entry), resolved
+
+
+def _merged_preview(detail: str | None) -> re.Match[str] | None:
+    """Hermes reports extra commands in its one-line preview, not in shell syntax."""
+    if not detail or " + " not in detail or "\n" in detail or "<<" in detail or " #" in detail:
+        return None
+    return _MORE_COMMANDS.search(detail)
 
 
 def _terminal_command_text(name: str | None, detail: str | None, args: dict[str, Any] | None) -> str:
@@ -1257,7 +1283,8 @@ def _terminal_command_text(name: str | None, detail: str | None, args: dict[str,
     return detail or ""
 
 
-_DETAIL_MAX_CHARS = 80
+_DETAIL_MAX_CHARS = 120
+_FULL_DETAIL_MAX_CHARS = 2400
 
 
 def _oneline_clip(text: str, limit: int = _DETAIL_MAX_CHARS) -> str:
@@ -1606,6 +1633,9 @@ def _tool_display_names(name: str | None, detail: str | None = None, args: dict[
     aliased = _terminal_program_spec(name, detail, args)
     if aliased is not None:
         _zh, _en, _emoji = aliased[1]
+        if merged := _merged_preview(detail):
+            count = merged[1]
+            return f"{_en} · {count} more command{'s' if count != '1' else ''}", f"{_zh} · 另有 {count} 条命令"
         return _en, _zh
     knowledge = _viking_knowledge_spec(name, detail, args)
     if knowledge is not None:
@@ -1669,6 +1699,82 @@ def _clip_tool_output(text: str) -> str:
         return text
     omitted = len(text) - _TOOL_OUTPUT_MAX_CHARS
     return f"{text[:_TOOL_OUTPUT_MAX_CHARS]}\n…（已截断 {omitted} 字符）"
+
+def _tail_log(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    tail = text[-(limit - 2):]
+    return "…\n" + tail
+
+
+def terminal_error_summary(result: Any) -> str:
+    """Read the terminal envelope before the generic result preview cuts off its tail."""
+    data = result
+    if isinstance(result, str) and len(result) <= 1_000_000 and result.lstrip().startswith("{"):
+        try:
+            data = json.loads(result)
+        except (ValueError, RecursionError):
+            pass
+    if isinstance(data, dict):
+        lines = []
+        for key in ("exit_code", "returncode", "return_code"):
+            if data.get(key) is not None:
+                lines.append(f"退出码: {str(data[key])[:24]}")
+                break
+        for key, label in (("error", "错误"), ("message", "消息"), ("stderr", "stderr")):
+            value = data.get(key)
+            if value:
+                lines.append(f"{label}: {_tail_log(str(value).strip(), 220)}")
+        output = data.get("output") or data.get("stdout") or data.get("result")
+        if output:
+            lines.append(_tail_log(str(output).strip(), 480))
+        if lines:
+            return "\n".join(lines)
+    if not result:
+        return ""
+    text = str(result).strip()
+    return text if len(text) <= 800 else text[:160] + "\n" + _tail_log(text, 635)
+
+
+def _step_detail(step: ToolStep, sanitizer: str | None) -> tuple[str, str]:
+    """Only take display fields, never the file contents or the complete args dict."""
+    args = step.args or {}
+    detail = _sanitize_detail(step.detail, sanitizer)
+    full = detail
+    if sanitizer == "path":
+        path = next((args[k].strip() for k in ("path", "file_path", "filename", "file")
+                     if isinstance(args.get(k), str) and args[k].strip()), "")
+        if path:
+            detail, full = _basename_only(path), path
+        elif not step.detail.endswith(("...", "…")) and ("/" in step.detail or "\\" in step.detail):
+            full = step.detail
+    elif sanitizer == "command":
+        command = _terminal_command_text(step.name, step.detail, args)
+        alias = _terminal_program_spec(step.name, step.detail, args)
+        if alias and command == step.detail and (merged := _merged_preview(step.detail)):
+            command = command[:merged.start()]
+        api_detail = args.get("_hls_image_detail")
+        prepared = _literal_cat_heredoc_tail(command) if alias else None
+        if alias and isinstance(api_detail, str) and api_detail.strip():
+            detail = full = api_detail
+        elif alias and prepared is not None and prepared != command:
+            detail = full = _sanitize_detail(_prepared_image_detail(prepared, alias[0]), sanitizer)
+        else:
+            full = redact_inline_secrets(command)
+            detail = _sanitize_detail(command, sanitizer)
+            if alias and alias[0]:
+                detail = _strip_leading_program(detail, alias[0], _shell_variables(command))
+                if any(t.lower().removesuffix(".exe") in _PARSEHUB_PROGRAMS for t in alias[0]):
+                    detail = _strip_parsehub_verb(detail)
+    preview = _oneline_clip(detail, 255 if sanitizer == "path" else _DETAIL_MAX_CHARS)
+    if not preview or not full or full == preview:
+        return preview, ""
+    if sanitizer == "command" and len(full) <= _DETAIL_MAX_CHARS and "\n" not in full and full.endswith(preview):
+        return preview, ""
+    if len(full) > _FULL_DETAIL_MAX_CHARS:
+        full = full[:_FULL_DETAIL_MAX_CHARS - 1] + "…"
+    return preview, full
+
 
 class ToolUseTracker:
     """按 session 隔离，每个会话独立生命周期."""
@@ -1795,6 +1901,8 @@ class ToolUseTracker:
         desc = _resolve_tool_descriptor(name)
         sanitizer = desc.get("sanitizer") if desc else None
         output = _clip_tool_output(output)
+        if error and sanitizer == "command" and error.lstrip().startswith("{"):
+            error = terminal_error_summary(error) or error
         error = _clip_tool_output(error)
         status = "error" if error else "success"
         if not error:
@@ -1854,27 +1962,9 @@ class ToolUseTracker:
                 base_title += suffix
                 base_title_zh += suffix
             sanitizer = desc.get("sanitizer") if desc else None
-            detail = _sanitize_detail(s.detail, sanitizer)
-            aliased = _terminal_program_spec(s.name, s.detail, s.args)
-            if aliased is not None:
-                api_detail = (s.args or {}).get("_hls_image_detail") if isinstance(s.args, dict) else None
-                if isinstance(api_detail, str) and api_detail.strip():
-                    detail = _oneline_clip(api_detail)
-                else:
-                    command = _terminal_command_text(s.name, s.detail, s.args)
-                    prepared = _literal_cat_heredoc_tail(command)
-                    if prepared is not None and prepared != command:
-                        detail = _oneline_clip(_sanitize_detail(_prepared_image_detail(prepared, aliased[0]), sanitizer))
-                    else:
-                        variables = _shell_variables(command)
-                        if command != (s.detail or ""):
-                            # Rebuilt from the full command so the arguments survive
-                            # Hermes's preview cap; clipped to keep the row one line.
-                            detail = _oneline_clip(_strip_leading_program(_sanitize_detail(command, sanitizer), aliased[0], variables))
-                        else:
-                            detail = _strip_leading_program(detail, aliased[0], variables)
-                if any(token.lower().removesuffix(".exe") in _PARSEHUB_PROGRAMS for token in aliased[0]):
-                    detail = _strip_parsehub_verb(detail)
+            if s.display_detail is None:
+                s.display_detail = _step_detail(s, sanitizer)
+            detail, full_detail = s.display_detail
             steps.append(
                 {
                     "name": s.name,
@@ -1882,6 +1972,7 @@ class ToolUseTracker:
                     "title_zh": base_title_zh,
                     "status": s.status,
                     "detail": detail,
+                    "full_detail": full_detail,
                     "output": s.output,
                     "error": s.error,
                     # Kept as the emoji-grouping key (_TOOL_EMOJI_BY_ICON);

@@ -418,7 +418,9 @@ def _maybe_wrap_callbacks(agent) -> None:
                     # fourth positional on tool.started (tool_executor.py). The
                     # preview is capped by display.tool_preview_length and
                     # skips keys like ``uri``, so the card keeps the dict too.
-                    _tool_args = args[0] if args and isinstance(args[0], dict) else None
+                    _tool_args = args[0] if args and isinstance(args[0], dict) else kwargs.get("tool_args")
+                    if not isinstance(_tool_args, dict):
+                        _tool_args = None
                     if event_type == "tool.started" and tool_name in ("image_generate", "terminal"):
                         # Snapshot display metadata, including terminal scripts
                         # that call Hermes's image provider internally.
@@ -440,7 +442,12 @@ def _maybe_wrap_callbacks(agent) -> None:
                         # except errors, whose message lives in the result.
                         if kwargs.get("is_error"):
                             _tool_status = "error"
-                            _tool_detail = _tool_result_text(kwargs.get("result")) or _tool_detail
+                            if tool_name == "terminal":
+                                from ..state.tooluse import terminal_error_summary
+
+                                _tool_detail = terminal_error_summary(kwargs.get("result")) or _tool_detail or "执行失败"
+                            else:
+                                _tool_detail = _tool_result_text(kwargs.get("result")) or _tool_detail
                         else:
                             try:
                                 from ..state.tooluse import _magpie_mcp_spec

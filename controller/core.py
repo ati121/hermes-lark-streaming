@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from ..cardkit.history import PanelView, history_reserve
 from ..config import Config, hermes_home
 from ..feishu import (
     FeishuClient,
@@ -1049,6 +1050,9 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
         if not isinstance(snap, dict):
             snap = {}
         snap["card"] = card
+        state = session.unified_state
+        if state and state.final_panel_snapshot:
+            snap["history"], snap["panel"] = state.final_panel_snapshot
         snap["card_msg_id"] = key
         snap["card_id"] = getattr(session, "card_id", None)
         if getattr(session, "text_sizes", None) is not None:
@@ -1091,19 +1095,22 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
                 preview=False,
             )
             existing = strip_reasoning_region(els)
+            extra_bytes, extra_tags = history_reserve(existing)
+            byte_limit = CARD_BUDGET_BYTES - extra_bytes
+            element_limit = CARD_ELEMENT_LIMIT - extra_tags
             # Keep the answer's existing Markdown and assign any remaining
             # table budget to the newly opened reasoning text.
             def assemble():
                 budgeted = _enforce_markdown_table_budget([*existing, *new_els])[len(existing):]
                 body["elements"] = budgeted + existing
-                return card_fits(new_card)
+                return card_fits(new_card, byte_limit=byte_limit, element_limit=element_limit)
 
             if not assemble():
-                if len(new_els) < 2 or count_elements(new_card) > CARD_ELEMENT_LIMIT:
+                if len(new_els) < 2 or count_elements(new_card) > element_limit:
                     return False
                 reasoning_el = new_els[-1]
                 raw = reasoning_el["content"]
-                available = json_size(raw) - (json_size(new_card) - CARD_BUDGET_BYTES) - 32
+                available = json_size(raw) - (json_size(new_card) - byte_limit) - 32
                 if available < 8:
                     return False
                 reasoning_el["content"] = _reasoning_prefix(raw, available, by_bytes=True)
@@ -1143,6 +1150,66 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
                     continue
                 raise
         return False
+
+    async def on_tool_page(self, *, card_msg_id: str, cursor: int, detail: int = -1) -> None:
+        """Handle process navigation without sending a tool event back to Hermes."""
+        if not self.enabled or not card_msg_id or self._client is None:
+            return
+        view = PanelView(cursor, detail)
+        session = next((s for s in self._sess_values_snapshot() if s.card_msg_id == card_msg_id), None)
+        if session is not None:
+            if session.seal_task is not None or session.state == COMPLETING:
+                return
+            state = session.unified_state
+            if state is not None and not session.is_terminal_phase:
+                with session._stream_lock:
+                    if not session.accepts_stream_updates or not state.panel_visible:
+                        return
+                    state.panel_view = view
+                    state.panel_dirty = True
+                await session.flush.flush_now(lambda: self._do_unified_flush(session))
+                return
+
+        snap = self._rsn_map().get(card_msg_id)
+        if not snap or snap.get("card_msg_id") != card_msg_id or not snap.get("history"):
+            await self._client.reply_text(card_msg_id, "这张卡片的执行记录已过期，无法再查看详情。")
+            return
+        if not snap["history"].accepts(view):
+            return
+        async with snap.setdefault("action_lock", asyncio.Lock()):
+            await self._apply_tool_page(snap, view)
+
+    async def _apply_tool_page(self, snap: dict, view: PanelView) -> None:
+        from ..cardkit.budget import card_fits
+        from ..cardkit.elements import UNIFIED_PANEL_ELEMENT_ID
+        from ..cardkit.md import _enforce_markdown_table_budget
+        from .linear_mixin import _panel_update_action
+
+        panel = snap["history"].render({**snap["panel"], "expanded": True}, view)
+        # Never consume the answer's table slots when switching to older reasoning.
+        panel = _enforce_markdown_table_budget([panel], limit=0)[0]
+        card = snap.get("card")
+        if card is not None:
+            body = card["body"]
+            elements = list(body["elements"])
+            for i, element in enumerate(elements):
+                if element.get("element_id") == UNIFIED_PANEL_ELEMENT_ID:
+                    elements[i] = panel
+                    break
+            else:
+                return
+            updated = {**card, "body": {**body, "elements": elements}}
+            if updated == card or not card_fits(updated):
+                return
+            await self._client.update_card(snap["card_msg_id"], updated)
+            snap["card"] = updated
+        else:
+            # A closed CardKit entity is not an IM card. Patch only its panel.
+            action = _panel_update_action(panel)
+            action["params"]["partial_element"]["expanded"] = True
+            snap["seq"] += 1
+            await self._client.cardkit_batch_update(snap["card_id"], [action], sequence=snap["seq"])
+        snap["panel"] = panel
 
     async def on_reasoning_toggle(self, *, card_msg_id: str = "", expanded: bool = True) -> None:
         """卡片上「展开全部思考 / 收起思考」按钮回调（已封卡的会话也能重渲染）。
@@ -1184,8 +1251,9 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
                     _logger.debug("HLS: reasoning toggle expired-notice reply failed", exc_info=True)
             return
         try:
-            if await self._apply_reasoning_snapshot(snap, expanded):
-                snap["expanded"] = bool(expanded)
+            async with snap.setdefault("action_lock", asyncio.Lock()):
+                if await self._apply_reasoning_snapshot(snap, expanded):
+                    snap["expanded"] = bool(expanded)
         except Exception:
             _logger.warning("HLS: reasoning toggle snapshot update failed", exc_info=True)
 
@@ -1887,7 +1955,8 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
                 original = self._rsn_map().get(session.card_msg_id)
                 if (
                     not index and isinstance(fallback_id, str) and fallback_id and isinstance(original, dict)
-                    and any(element.get("element_id") == "rsn_toggle" for element in card["body"]["elements"])
+                    and any(element.get("element_id") in ("rsn_toggle", "agent_process_panel")
+                            for element in card["body"]["elements"])
                 ):
                     # The replacement reply has its own reasoning buttons and
                     # must not redirect them to the original, still-frozen card.

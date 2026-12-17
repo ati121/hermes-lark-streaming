@@ -3261,10 +3261,7 @@ class TestSealRetryTrims:
 
     @pytest.mark.asyncio
     async def test_retry_trims_oversized_panel(self) -> None:
-        from hermes_lark_streaming.cardkit.elements import (
-            COLLAPSE_HINT_ELEMENT_ID,
-            _count_tag_objects,
-        )
+        from hermes_lark_streaming.cardkit.elements import _count_tag_objects
 
         ctrl = _setup_ctrl()
         client = ctrl._client
@@ -3306,10 +3303,11 @@ class TestSealRetryTrims:
             and a["params"]["element_id"] == UNIFIED_PANEL_ELEMENT_ID
         )
         children = panel_action["params"]["partial_element"]["elements"]
-        # Trimming must have run: the retry is under budget and carries the
-        # collapse hint that records what was folded away.
-        assert _count_tag_objects(children) <= 200
-        assert any(c.get("element_id") == COLLAPSE_HINT_ELEMENT_ID for c in children)
+        # The retry keeps a whole-tool navigation button rather than a count of DOM rows.
+        assert _count_tag_objects(children) <= 48
+        assert children[0]["tag"] == "button"
+        assert children[0]["behaviors"][0]["value"]["hls_action"] == "tool_page"
+        assert "cmd 59" in str(children)
 
 
 class TestSinglePanelBuilder:

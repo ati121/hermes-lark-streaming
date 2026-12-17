@@ -38,9 +38,11 @@ class TestParseHubAlias:
         assert _tool_emoji("terminal", command) in {"🕷️", "🗂️", "⚙️", "📖"}
         assert _tool_emoji("terminal", command) != "🖥️"
 
+    def test_file_commands_do_not_invoke_parsehub(self) -> None:
+        assert _tool_display_names("terminal", "ls -la")[1] == "浏览目录"
+        assert _tool_display_names("terminal", "grep -rn ph notes.txt")[1] == "搜索内容 · notes.txt"
+
     @pytest.mark.parametrize("command", [
-        "ls -la",
-        "grep -rn ph notes.txt",   # 只是参数
         "echo ph d link",          # 只是回显
         "photoshop --version",     # 名字不完全匹配
         "phx d link",              # 不是 ph

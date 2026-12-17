@@ -488,7 +488,20 @@ pending 行用橙色，状态行继续显示 🎨。Hermes 的 `tool.completed` 
 Hermes 上报 `terminal` 后，卡片优先显示实际程序或操作，无法识别时保留 🖥️ 终端命令。
 例如 `python train.py` 显示 Python · train.py，`speedtest` 显示网络测速，`ssh example.org uptime`
 显示 SSH · example.org。SSH 目标与命令详情会显示在卡片中，如需过滤请在网关转发前处理。
-要扩展识别范围，在 `state/tooluse.py` 里加规则：
+
+`python3 - <<'EOF'` 等标准输入脚本显示「Python · 内联脚本」，`for`、`while`、`until`
+显示「循环执行」。按外层调用判断，不把脚本正文里的命令当成独立调用。已有明确生图标记时仍优先显示生图。
+`ls -la + 6 commands` 显示「浏览目录 · 另有 6 条命令」；数量取自 Hermes 的预览，不按管道或分号推算。
+
+文件操作会尽量带上目标名：`cat /app/config.yaml` → 读取文件 · config.yaml，
+`rm cache.json` → 删除文件 · cache.json，`rm -rf build/` → 删除目录 · build，
+`find . -name '*.py'` → 查找文件 · *.py。目录删除按递归或目录选项判断，不访问文件系统。
+`cd` 单独执行显示切换目录，`cd /app && python train.py` 仍显示 Python · train.py。
+
+要扩展识别范围：
+
+- `state/terminal_files.py`：文件、目录、搜索、权限、归档等操作与目标名提取。无法确定目标时只显示操作。
+- `state/tooluse.py` 中的规则：
 
 - `_TERMINAL_SIMPLE_SPECS`：普通程序名到中英文标签和 emoji 的映射。
   `_terminal_semantic_spec` 处理常见包装命令、脚本和子命令，不执行命令。
@@ -536,8 +549,8 @@ Hermes 上报 `terminal` 后，卡片优先显示实际程序或操作，无法�
 
 匹配的是每个 shell 段开头的程序名，跳过 `sudo`/`env`/变量赋值并去掉路径；程序是
 `python3`/`bash`/`node` 这类解释器时，看它后面的脚本名。只出现在参数里不算
-（`pip install imageio` 是 Pip 包管理，`ls …/images/` 仍是终端命令）。命中后工具行、状态行和面板
-标题都按该程序显示，detail 里去掉程序名和脚本名只留参数。
+（`pip install imageio` 是 Pip 包管理，`ls …/images/` 是浏览目录 · images）。命中后工具行、状态行和面板
+标题都按该程序显示。程序名或脚本名已在标签中体现时，详情通常只保留参数；文件操作、循环和内联脚本仍保留命令开头。
 
 变量引用同样算数：同一行里的 `NAME=value`、`export NAME=value` 先收集成一张表，
 随后出现的 `$NAME` / `${NAME}` 按这张表解析。所以 `GH=/opt/data/.local/bin/gh; …
@@ -550,7 +563,20 @@ $GH api repos/…`（serveom 的常见写法）和 `export GH=…` 都能命中 
 
 匹配用的是 Hermes 在 `tool.started` 事件里一并传来的完整参数字典，不是预览文本：
 飞书平台的预览默认截到 40 字（`display.tool_preview_length`），带长路径的命令预览里
-根本没有脚本名。命中别名的行 detail 也从完整参数重建，超过 80 字截断成一行。
+根本没有脚本名。读写文件和补丁操作优先从路径参数取文件名，终端优先从 `command`
+重建详情，单行预览上限 120 字符。详情不包含写入文件的正文。终端错误优先解析
+`exit_code`、`error`、`stderr` 和输出末尾，再生成摘要，不改变返回给模型的结果。
+
+### 执行过程分页与详情
+
+- 最新一页最多展示 5 条记录（工具调用或推理轮次），仍受 `max_tool_steps`、
+  `max_reasoning_rounds` 和面板大小限制。空间不足时整条换页，不按标题、参数、输出分别计数。
+- 点击「查看更早」「下一页」「回到最新」在同一张卡片浏览。长命令或含目录的文件名
+  支持电脑悬停预览，也可以点击详情行查看更长文本，再点「返回执行过程」。超长内容仍会
+  根据面板预算截断。悬停不发起 API 请求；点击翻页使用 `tool_page` 卡片回调，
+  需启用飞书卡片交互事件。群内更新的是共享卡片，不是个人视图。
+- 历史随本次网关进程保存在有容量限制的内存快照中，重启或缓存淘汰后不能翻页。
+  旧版卡片的纯文字折叠提示不会自动变成按钮。
 
 ## 多 Profile 网关（multiplex）
 

@@ -16,6 +16,7 @@ from .elements import (
     build_card_text_size_style,
     enforce_element_limit,
 )
+from .history import history_reserve
 from .i18n import _LOCALES, _T, _i18n, _t
 from .md import (
     MAX_MARKDOWN_COMPONENT_TABLES,
@@ -158,7 +159,7 @@ def card_visible_text(card: dict[str, Any]) -> str:
                 yield element.get("content", "")
             elif element.get("tag") == "div":
                 yield element.get("text", {}).get("content", "")
-            if element.get("tag") == "collapsible_panel":
+            if element.get("tag") in ("collapsible_panel", "interactive_container"):
                 yield from texts(element.get("elements", []))
 
     return "\n\n".join(part for part in texts(card["body"]["elements"]) if part.strip())
@@ -171,10 +172,11 @@ def paginate_card(card: dict[str, Any]) -> list[dict[str, Any]]:
     reserve_reasoning = "rsn_toggle" in ids and "rsn_body" not in ids
 
     def fits(candidate, *, first=False):
+        extra_bytes, extra_tags = history_reserve(candidate["body"]["elements"]) if first else (0, 0)
         if first and reserve_reasoning:
-            # A reasoning button adds a markdown block and its text when opened.
-            return card_fits(candidate, byte_limit=CARD_BUDGET_BYTES - 600, element_limit=CARD_ELEMENT_LIMIT - 2)
-        return card_fits(candidate)
+            extra_bytes += 600
+            extra_tags += 2
+        return card_fits(candidate, byte_limit=CARD_BUDGET_BYTES - extra_bytes, element_limit=CARD_ELEMENT_LIMIT - extra_tags)
 
     if fits(card, first=True):
         return [card]

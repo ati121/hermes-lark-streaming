@@ -4,6 +4,29 @@ This public changelog intentionally omits deployment topology, private service
 identifiers, production log excerpts, credentials, and environment-specific
 filesystem paths.
 
+## v1.73 (2026-12-17, personal fork)
+
+### Added — interactive execution history
+
+- Browse earlier steps, move forward or jump back to the latest activity on
+  new Feishu cards. Completed cards remain navigable while their snapshots
+  are cached. In group chats, navigation changes the shared card.
+- Use full tool arguments when available to recover filenames and show up to
+  120 characters of a command. Hover on desktop or click for longer details
+  within the card size limits. No extra background polling is required.
+
+### Changed — terminal labels and errors
+
+- Identify inline Python scripts, shell loops, file and directory operations,
+  archives and system commands. Show target names when available and preserve
+  the extra command count reported by Hermes.
+- Summarize terminal errors before clipping long output, keeping the exit code,
+  error information and the end of the log when available.
+
+### Validation
+
+- Full default suite: **2,577 passed**. No live Feishu messages were sent.
+
 ## v1.72 (2026-12-17, personal fork)
 
 ### Changed — terminal labels and model activity

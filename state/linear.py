@@ -25,6 +25,8 @@ class UnifiedLinearState:
         "_current_reasoning",
         "_reasoning_start",
         "tool_steps_dirty",
+        "panel_view",
+        "final_panel_snapshot",
         "answer_text",
         "panel_dirty",
         "answer_dirty",
@@ -43,7 +45,9 @@ class UnifiedLinearState:
         self._current_reasoning: str = ""
         self._reasoning_start: float = 0.0
 
-        # Tool tracking — dirty flag only; actual steps come from ToolUseTracker
+        # Tool tracking — navigation stays local to this card, never the agent turn.
+        self.panel_view = None
+        self.final_panel_snapshot = None
         self.tool_steps_dirty: bool = False
 
         # Answer tracking
