@@ -13,6 +13,7 @@ from .i18n import _T, _i18n, _t
 from .md import (
     _RE_LIST_MARKER,
     MAX_MARKDOWN_COMPONENT_TABLES,
+    SPACING_TOP_MARGIN,
     _code_block_ranges,
     _downgrade_tables,
     _longest_backtick_run,
@@ -403,7 +404,7 @@ def build_answer_elements(
             text_sizes=text_sizes,
         )
         if index:
-            element["margin"] = "16px 0px 0px 0px"
+            element["margin"] = SPACING_TOP_MARGIN
         elements.append(element)
     return elements
 

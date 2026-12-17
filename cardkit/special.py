@@ -11,6 +11,7 @@ from .elements import _escape_md
 from .i18n import _LOCALES, _T, _i18n
 from .md import (
     _MAX_CRON_TABLES,
+    SPACING_TOP_MARGIN,
     _downgrade_tables,
     _enforce_markdown_table_budget,
     _normalize_list_markers,
@@ -113,7 +114,7 @@ def _static_markdown_elements(content: str) -> list[dict[str, Any]]:
         for index, block in enumerate(split_answer_spacing_blocks(chunk)):
             element: dict[str, Any] = {"tag": "markdown", "content": block}
             if index:
-                element["margin"] = "16px 0px 0px 0px"
+                element["margin"] = SPACING_TOP_MARGIN
             elements.append(element)
     return elements
 

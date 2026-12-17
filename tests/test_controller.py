@@ -818,7 +818,7 @@ class TestLinearDispatch:
             ]
             assert [element["content"] for element in answer] == ["Before table", table, "After table"]
             assert answer[0]["margin"] == "0px 0px 0px 0px"
-            assert all(element["margin"] == "16px 0px 0px 0px" for element in answer[1:])
+            assert all(element["margin"] == "12px 0px 0px 0px" for element in answer[1:])
 
     def test_cardkit_seal_uses_explicit_table_spacing(self) -> None:
         ctrl = _setup_ctrl(linear=True)
@@ -844,7 +844,7 @@ class TestLinearDispatch:
         )
         assert additions["type"] == "insert_after"
         assert [element["content"] for element in additions["elements"]] == [table, "After"]
-        assert all(element["margin"] == "16px 0px 0px 0px" for element in additions["elements"])
+        assert all(element["margin"] == "12px 0px 0px 0px" for element in additions["elements"])
 
     @pytest.mark.parametrize("chunking", ["whole", "boundaries", "characters"])
     def test_interactive_stream_preserves_spacing_after_list(self, chunking: str) -> None:
@@ -866,7 +866,7 @@ class TestLinearDispatch:
             answer = [el for el in card["body"]["elements"]
                       if el.get("element_id", "").startswith(ANSWER_ELEMENT_ID)]
             assert [el["content"] for el in answer] == ["- 第一项\n- 第二项", section]
-            assert answer[1]["margin"] == "16px 0px 0px 0px"
+            assert answer[1]["margin"] == "12px 0px 0px 0px"
 
     def test_cardkit_seal_inserts_list_spacing_without_changing_answer_tag(self) -> None:
         ctrl = _setup_ctrl(linear=True)
@@ -887,7 +887,7 @@ class TestLinearDispatch:
                          and a["params"]["target_element_id"] == ANSWER_ELEMENT_ID)
         assert additions["type"] == "insert_after"
         assert additions["elements"][0]["content"] == "📌 **说明**\n\n说明正文"
-        assert additions["elements"][0]["margin"] == "16px 0px 0px 0px"
+        assert additions["elements"][0]["margin"] == "12px 0px 0px 0px"
 
     def test_colored_heading_before_list_in_stream_and_cardkit_seal(self) -> None:
         ctrl = _setup_ctrl(linear=True)
@@ -903,7 +903,7 @@ class TestLinearDispatch:
             answer = [el for el in card["body"]["elements"]
                       if el.get("element_id", "").startswith(ANSWER_ELEMENT_ID)]
             assert [el["content"] for el in answer] == [heading, items]
-            assert answer[1]["margin"] == "16px 0px 0px 0px"
+            assert answer[1]["margin"] == "12px 0px 0px 0px"
 
         session._creation_stages.add("answer")
         actions = ctrl._build_seal_actions(
@@ -919,7 +919,7 @@ class TestLinearDispatch:
                          and a["params"]["target_element_id"] == ANSWER_ELEMENT_ID)
         assert additions["type"] == "insert_after"
         assert [el["content"] for el in additions["elements"]] == [items]
-        assert additions["elements"][0]["margin"] == "16px 0px 0px 0px"
+        assert additions["elements"][0]["margin"] == "12px 0px 0px 0px"
 
     def test_linear_thinking_dispatches(self) -> None:
         ctrl = _setup_ctrl()

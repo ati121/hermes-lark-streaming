@@ -46,6 +46,7 @@ _RE_BOLD_HEADING = re.compile(
     re.IGNORECASE,
 )
 _MAX_ANSWER_SPACING_BLOCKS = 64
+SPACING_TOP_MARGIN = "12px 0px 0px 0px"
 
 __all__ = [
     "_MAX_CRON_TABLES",

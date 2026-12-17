@@ -4,6 +4,21 @@ This public changelog intentionally omits deployment topology, private service
 identifiers, production log excerpts, credentials, and environment-specific
 filesystem paths.
 
+## v1.77 (2026-12-17, personal fork)
+
+### Changed — compact 12px paragraph spacing
+
+- Use a shared 12px top margin for blank-line spacing around tables, after
+  lists and between headings and lists, across interactive streaming cards,
+  sealed CardKit cards and static cron/gateway cards. Text, line breaks and
+  element budgets are unchanged.
+
+### Validation
+
+- Full default suite: **2,640 passed**; spacing and controller tests cover
+  12px margins on streaming, seal and static cards. No live Feishu messages
+  were sent.
+
 ## v1.76 (2026-12-17, personal fork)
 
 ### Changed — error and interrupt panels start collapsed
