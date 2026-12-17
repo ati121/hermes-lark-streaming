@@ -1,4 +1,4 @@
-"""Feishu needs an element margin to preserve a blank line after a list."""
+"""Feishu needs an element margin for authored gaps before and after lists."""
 
 from __future__ import annotations
 
@@ -71,12 +71,42 @@ def test_list_followed_by_top_level_code_gets_margin_before_the_code() -> None:
     ]
 
 
-def test_multiple_sections_keep_heading_and_its_paragraph_together() -> None:
-    first = f"📌 **第一节**\n\n{_LIST}"
-    second = f"📌 **第二节**\n\n{_LIST}"
-    assert split_list_spacing_blocks(f"{first}\n\n{second}\n\n{_SECTION}") == [
-        first, second, _SECTION,
-    ]
+def test_multiple_sections_separate_lists_but_keep_ordinary_paragraphs_with_titles() -> None:
+    first = "📌 **第一节**"
+    second = "📌 **第二节**"
+    expected = [first, _LIST, second, _LIST, _SECTION]
+    assert split_list_spacing_blocks("\n\n".join(expected)) == expected
+
+
+@pytest.mark.parametrize("heading", [
+    "## 标题", "###### 标题", "**标题**", "📌 **标题**", "📝 <font color='blue'>**标题**</font>",
+    '<font color="blue">**标题**</font>', "**<font color='blue'>标题</font>**",
+])
+@pytest.mark.parametrize("marker", ["-", "1.", "•"])
+def test_heading_blank_line_before_top_level_list(heading: str, marker: str) -> None:
+    items = f"{marker} 第一项\r\n{marker} 第二项"
+    assert split_list_spacing_blocks(f"{heading}\r\n \t\r\n{items}") == [heading, items]
+
+
+@pytest.mark.parametrize("source", [
+    "**标题**\n- 一项", "**标题**\n\n- ", "**标题**\n\n正文\n\n- 一项",
+    "**重点** 和普通正文\n\n- 一项", "普通正文\n\n- 一项", "> **引用**\n\n- 一项",
+    "    **缩进代码**\n\n- 示例", "**标题**\n\n    - 缩进代码", "**标题**\n\n- - -",
+    "- **项目**\n\n- 同级项目", "- 项目\n\n  **小标题**\n\n  - 嵌套项目",
+    "```md\n**标题**\n\n- 示例\n```", "~~~md\n## 标题\n\n- 示例\n~~~",
+    "`跨行\n**标题**\n\n- 示例\n结束`", "**标题**\n```md\n示例\n```\n\n- 一项",
+])
+def test_no_margin_for_non_heading_or_internal_list_boundaries(source: str) -> None:
+    assert split_list_spacing_blocks(source) == [source]
+
+
+@pytest.mark.parametrize("builder", [build_cron_card, build_gateway_card])
+def test_static_heading_and_list_receive_one_real_margin(builder) -> None:
+    heading = "📝 <font color='blue'>**标题**</font>"
+    elements = builder(f"{heading}\n\n{_LIST}")["body"]["elements"]
+    assert [e["content"] for e in elements] == [heading, _LIST]
+    assert "margin" not in elements[0]
+    assert elements[1]["margin"] == "16px 0px 0px 0px"
 
 
 def test_crlf_and_whitespace_only_blank_lines_keep_content_line_endings() -> None:

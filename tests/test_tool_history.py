@@ -1,6 +1,7 @@
 """End-to-end offline checks for tool navigation, from callback values to card writes."""
 
 import asyncio
+from copy import deepcopy
 from unittest.mock import AsyncMock
 
 import pytest
@@ -183,6 +184,88 @@ async def test_history_and_reasoning_callbacks_preserve_each_other():
     assert "推理快照" not in str(after) and panel(after) == panel(card)
     await ctrl.on_tool_page(card_msg_id="om_card", cursor=9999)
     assert ctrl._client.update_card.await_args.args[1] is after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interactive", [True, False], ids=["im", "cardkit"])
+@pytest.mark.parametrize("expanded", [False, True], ids=["collapsed", "expanded"])
+@pytest.mark.parametrize(("count", "repeats"), [(64, 420), (40, 650)], ids=["full", "compact"])
+async def test_oversized_history_survives_seal_and_answer_pagination(interactive, expanded, count, repeats, monkeypatch):
+    """Over 150 KiB of tool results must stay navigable, not spill onto answer pages."""
+    ctrl, session = pipeline(0, interactive=interactive)
+    monkeypatch.setitem(ctrl._cfg._raw["hermes_lark_streaming"], "panel_expanded", expanded)
+    state = session.unified_state
+    results = [f"row-{i:02d} " + "数据" * repeats + f" end-{i:02d}" for i in range(count)]
+    assert sum(len(result.encode()) for result in results) > 150 * 1024
+    for i, result in enumerate(results):
+        session.tool_use.record_start("terminal", f"cat /example/item-{i:02d}.log")
+        session.tool_use.record_end("terminal", output=result)
+        state.on_tool_event()
+    answer = "龘" * 5000 + "麤" * 5000 + "靐" * 5000
+    state.answer_text = ""
+    state.on_answer_delta(answer)
+    session.state = COMPLETING
+    assert await ctrl._do_linear_complete(session)
+    assert session.unified_state is None
+
+    client = ctrl._client
+    first = (client.update_card if interactive else client.cardkit_update).await_args.args[1]
+    pages = [first, *(call.args[1] for call in client.reply_card.await_args_list)]
+    assert len(pages) > 1 and all(card_fits(page) for page in pages)
+    current = panel(first)
+    assert current["expanded"] is expanded
+    outside = [e for page in pages for e in page["body"]["elements"] if e is not current]
+    assert not any(e["tag"] == "collapsible_panel" for e in outside)
+    assert "item-" not in str(outside) and "row-" not in str(outside)
+    assert "".join(c for e in outside for c in e.get("content", "") if c in "龘麤靐") == answer
+
+    # Follow the actual buttons after the live session data has been released.
+    sealed = deepcopy(first)
+    remaining = len(results)
+    while remaining:
+        assert json_size(current) <= PANEL_BYTES and count_elements(current) <= PANEL_TAGS
+        older = next((r for r in current["elements"] if r.get("text", {}).get("content", "").startswith("查看更早")), None)
+        remaining = _check_result_groups(current, results, remaining, allow_compact=repeats == 650)
+        if not remaining:
+            assert older is None
+            break
+        assert older and callback(older)["cursor"] == remaining
+        client.reset_mock()
+        await ctrl.on_tool_page(card_msg_id="om_card", **callback(older))
+        if interactive:
+            client.update_card.assert_awaited_once()
+            updated = client.update_card.await_args.args[1]
+            assert card_fits(updated) and updated["body"]["elements"][1:] == sealed["body"]["elements"][1:]
+            current = panel(updated)
+        else:
+            client.cardkit_batch_update.assert_awaited_once()
+            action, = client.cardkit_batch_update.await_args.args[1]
+            assert action["params"]["element_id"] == UNIFIED_PANEL_ELEMENT_ID
+            current = {**current, **action["params"]["partial_element"]}
+        assert current["expanded"] is True
+        client.reply_card.assert_not_awaited()
+        client.reply_text.assert_not_awaited()
+    assert first == sealed
+
+
+def _check_result_groups(current, results, end, *, allow_compact):
+    """Each page must end immediately before the previously visited page."""
+    rows = [r for r in current["elements"] if r["tag"] != "button"]
+    assert rows and len(rows) % 3 == 0
+    start = end - len(rows) // 3
+    assert start >= 0
+    for i, (title, detail, output) in enumerate(zip(rows[::3], rows[1::3], rows[2::3], strict=True), start):
+        assert f"item-{i:02d}.log" in title["text"]["content"]
+        assert callback(detail)["detail"] == i
+        text = output["content"]
+        if allow_compact and "\n…\n" in text:
+            # Navigation controls can leave too little space for a 3.9 KB result.
+            prefix, suffix = text.split("\n…\n")
+            assert results[i][:100] in prefix
+            assert results[i][-100:] in suffix
+        else:
+            assert results[i] in text
+    return start
 
 
 def test_all_steps_reachable_under_byte_pressure_without_orphan_rows():

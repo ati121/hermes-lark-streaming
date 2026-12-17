@@ -4,6 +4,31 @@ This public changelog intentionally omits deployment topology, private service
 identifiers, production log excerpts, credentials, and environment-specific
 filesystem paths.
 
+## v1.75 (2026-12-17, personal fork)
+
+### Fixed — spacing between headings and lists
+
+- Preserve an authored blank line between a heading and a top-level list with a
+  16px margin on the list. Supports Markdown headings and standalone bold
+  headings, including emoji and Feishu color markup such as
+  `<font color='blue'>**Title**</font>`. A single newline, nested lists, code
+  and ordinary paragraphs keep their previous layout.
+
+### Fixed — oversized execution panels during physical pagination
+
+- When an already rendered execution panel exceeds a card's budget, paginate it
+  into multiple cards while keeping the panel's header, `element_id` and
+  collapsed/expanded state on every page. Keep each tool title, detail and
+  output or reasoning title and body together where it fits on one card; split
+  only a record that cannot fit on its own.
+- Preserve all rows and existing hints, without adding static fold notices.
+  Ordinary history navigation and long error, interrupt and review panel
+  delivery remain unchanged.
+
+### Validation
+
+- Full default suite: **2,640 passed**. No live Feishu messages were sent.
+
 ## v1.74 (2026-12-17, personal fork)
 
 ### Changed — cleaner status row

@@ -165,6 +165,29 @@ def card_visible_text(card: dict[str, Any]) -> str:
     return "\n\n".join(part for part in texts(card["body"]["elements"]) if part.strip())
 
 
+def _process_groups(rows: list[dict[str, Any]]):
+    """Recover the groups emitted by the tool and reasoning row builders.
+
+    Titles are rich-text divs, followed by an optional plain/interactive
+    detail and Markdown output. Standalone rows (including hints) stay intact.
+    """
+    i = 0
+    while i < len(rows):
+        start = i
+        title = rows[i]
+        i += 1
+        if title.get("tag") == "div" and title.get("text", {}).get("tag") == "lark_md":
+            if i < len(rows):
+                detail = rows[i]
+                if detail.get("tag") == "interactive_container" or (
+                    detail.get("tag") == "div" and detail.get("text", {}).get("tag") == "plain_text"
+                ):
+                    i += 1
+            if i < len(rows) and rows[i].get("tag") == "markdown":
+                i += 1
+        yield rows[start:i]
+
+
 def paginate_card(card: dict[str, Any]) -> list[dict[str, Any]]:
     """Pack a rendered card into ordered Feishu-sized pages without dropping body text."""
     elements = card["body"]["elements"]
@@ -189,8 +212,40 @@ def paginate_card(card: dict[str, Any]) -> list[dict[str, Any]]:
             shell["config"].pop("summary", None)
         return shell
 
-    def components(element, *, first=False):
-        if fits(page([element], first=first), first=first):
+    def process_panels(panel, *, first):
+        # Normal timeline pages are already bounded by PanelHistory. This path
+        # handles a rendered panel that cannot fit even on an empty card.
+        def fits_rows(rows):
+            candidate = {**panel, "elements": rows}
+            return fits(page([candidate], first=first), first=first)
+
+        rows = []
+        for group in _process_groups(panel["elements"]):
+            if rows and not fits_rows(rows + group):
+                yield {**panel, "elements": rows}
+                first = False
+                rows = []
+            # Retry the whole event without the first page's header and reserves.
+            if rows or fits_rows(group):
+                rows.extend(group)
+                continue
+
+            # Only an event too large for its own page may span cards.
+            for row in group:
+                split = row.get("tag") == "markdown" or not fits_rows([row])
+                for piece in components(row, first=first, force_split=split):
+                    if rows and not fits_rows([*rows, piece]):
+                        yield {**panel, "elements": rows}
+                        first = False
+                        rows = []
+                    if not rows and not fits_rows([piece]):
+                        raise ValueError("A process panel component cannot fit on an otherwise empty page")
+                    rows.append(piece)
+        if rows:
+            yield {**panel, "elements": rows}
+
+    def components(element, *, first=False, force_split=False):
+        if not force_split and fits(page([element], first=first), first=first):
             yield element
         elif element.get("tag") == "markdown":
             for piece in _split_large_markdown(element):
@@ -213,6 +268,9 @@ def paginate_card(card: dict[str, Any]) -> list[dict[str, Any]]:
                             }
                         yield {"tag": "div", "text": text}
         elif element.get("tag") == "collapsible_panel":
+            if element.get("element_id") == UNIFIED_PANEL_ELEMENT_ID and element.get("elements"):
+                yield from process_panels(element, first=first)
+                return
             title = element.get("header", {}).get("title")
             if title and title.get("content"):
                 yield from components({"tag": "markdown", "content": title["content"]}, first=first)
@@ -222,7 +280,7 @@ def paginate_card(card: dict[str, Any]) -> list[dict[str, Any]]:
             text = element["text"]
             yield from components({"tag": "markdown", **{
                 key: text[key] for key in ("content", "i18n_content", "text_size") if key in text
-            }}, first=first)
+            }}, first=first, force_split=force_split)
         else:
             raise ValueError("A card component cannot fit on an otherwise empty page")
 
@@ -230,7 +288,10 @@ def paginate_card(card: dict[str, Any]) -> list[dict[str, Any]]:
     current: list[dict[str, Any]] = []
     for source in elements:
         for element in components(source, first=not pages and not current):
-            if current and not fits(page([*current, element], first=not pages), first=not pages):
+            # Fragments share an element_id, which must be unique within a card.
+            next_panel = (element.get("element_id") == UNIFIED_PANEL_ELEMENT_ID
+                          and any(e.get("element_id") == UNIFIED_PANEL_ELEMENT_ID for e in current))
+            if current and (next_panel or not fits(page([*current, element], first=not pages), first=not pages)):
                 pages.append(page(current, first=not pages))
                 current = []
             current.append(element)

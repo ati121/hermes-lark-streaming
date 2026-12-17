@@ -39,6 +39,12 @@ _RE_LIST_MARKER = re.compile(r"^([ \t]*)([-+*•●▪◦]|[0-9]{1,9}[.)])([ \t]
 _RE_LIST_FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
 _RE_THEMATIC_BREAK = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
 _RE_BLOCK_HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+|$)")
+# A standalone bold line, optionally prefixed by an emoji and wrapped in Feishu color markup.
+_RE_BOLD_HEADING = re.compile(
+    r"(?:[^\w\s\x00-\x7f]+[ \t]*)?(?P<font><font\b[^>]*>[ \t]*)?"
+    r"\*\*(?!\s).+(?<!\s)\*\*(?(font)[ \t]*</font>)",
+    re.IGNORECASE,
+)
 _MAX_ANSWER_SPACING_BLOCKS = 64
 
 __all__ = [
@@ -455,7 +461,7 @@ def _split_spacing_blocks(text: str, boundaries: set[tuple[int, int]]) -> list[s
 
 
 def split_list_spacing_blocks(text: str) -> list[str]:
-    """Give blank lines after a top-level list a real card layout boundary.
+    """Preserve blank lines after a top-level list and before one following a heading.
 
     Blank lines between items, nested lists, continuation paragraphs and code
     inside an item stay in the same Markdown element. A single newline never
@@ -470,6 +476,7 @@ def split_list_spacing_blocks(text: str) -> list[str]:
     spans = iter(_inline_code_ranges(text))
     span = next(spans, None)
     blank_start: int | None = None
+    heading_candidate = ""
     last_end = 0
     offset = 0
     for line in text.splitlines(keepends=True):
@@ -513,9 +520,16 @@ def split_list_spacing_blocks(text: str) -> list[str]:
                     list_indent = None
             elif indent <= list_indent[0]:
                 list_indent = None
-        if item is not None and not in_span and list_indent is None and indent <= 3:
+        if item is not None and list_indent is None and indent <= 3:
+            if blank_start is not None and (
+                _RE_BLOCK_HEADING.match(heading_candidate)
+                or (heading_candidate.count("**") == 2 and _RE_BOLD_HEADING.fullmatch(heading_candidate.strip()))
+            ):
+                boundaries.add((blank_start, start))
             marker, gap = item.group(2, 3)
             list_indent = (indent, len((prefix + marker + gap).expandtabs(4)))
+        # Only the last top-level prose line before a blank can introduce a list.
+        heading_candidate = body if list_indent is None and indent <= 3 and not (in_span or fence) else ""
         if fence and not in_span and (indent <= 3 or (
             list_indent is not None and indent < list_indent[1] + 4
         )):

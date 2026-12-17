@@ -392,7 +392,7 @@ def build_answer_elements(
     element_id: str = ANSWER_ELEMENT_ID,
     text_sizes: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Use real margins for blank lines around tables and after lists."""
+    """Use real margins around tables, after lists and between headings and lists."""
     from .md import split_answer_spacing_blocks
 
     elements = []

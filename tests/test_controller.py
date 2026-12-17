@@ -889,6 +889,38 @@ class TestLinearDispatch:
         assert additions["elements"][0]["content"] == "📌 **说明**\n\n说明正文"
         assert additions["elements"][0]["margin"] == "16px 0px 0px 0px"
 
+    def test_colored_heading_before_list_in_stream_and_cardkit_seal(self) -> None:
+        ctrl = _setup_ctrl(linear=True)
+        session = _make_session("msg_heading_list", linear=True)
+        ctrl._sessions[session.message_id] = session
+        heading = "📝 <font color='blue'>**这份规范看完了**</font>"
+        items = "- `example` 第一项\n- 第二项"
+        with patch.object(ctrl, "_schedule_linear_flush"):
+            for chunk in [heading, "\n", "\n", "-", items[1:]]:
+                ctrl.on_answer(message_id=session.message_id, text=chunk)
+        for final in (False, True):
+            card = ctrl._build_interactive_linear_card(session, final=final)
+            answer = [el for el in card["body"]["elements"]
+                      if el.get("element_id", "").startswith(ANSWER_ELEMENT_ID)]
+            assert [el["content"] for el in answer] == [heading, items]
+            assert answer[1]["margin"] == "16px 0px 0px 0px"
+
+        session._creation_stages.add("answer")
+        actions = ctrl._build_seal_actions(
+            session, session.unified_state, footer_data=None, partial=False,
+            is_error=False, is_aborted=False, error_message="",
+            footer_fields=None, footer_show_label=False, trim_label="test",
+        )
+        update = next(a["params"]["partial_element"] for a in actions
+                      if a["action"] == "partial_update_element"
+                      and a["params"]["element_id"] == ANSWER_ELEMENT_ID)
+        assert update == {"content": heading}
+        additions = next(a["params"] for a in actions if a["action"] == "add_elements"
+                         and a["params"]["target_element_id"] == ANSWER_ELEMENT_ID)
+        assert additions["type"] == "insert_after"
+        assert [el["content"] for el in additions["elements"]] == [items]
+        assert additions["elements"][0]["margin"] == "16px 0px 0px 0px"
+
     def test_linear_thinking_dispatches(self) -> None:
         ctrl = _setup_ctrl()
         session = _make_session("msg_t", linear=True)
