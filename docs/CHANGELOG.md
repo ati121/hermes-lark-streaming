@@ -4,6 +4,30 @@ This public changelog intentionally omits deployment topology, private service
 identifiers, production log excerpts, credentials, and environment-specific
 filesystem paths.
 
+## v1.78 (2026-12-17, personal fork)
+
+### Added — semantic labels for Python and browser tool scripts
+
+- Inspect `execute_code` and `browser_exec` script arguments statically,
+  without executing code or calling a model. Recognize Hermes tool wrappers
+  (`web_search`, `web_extract`, `terminal`), common `subprocess` and
+  `urllib.request` calls, local file reads and browser navigation/page reads.
+- Show a useful target in the detail row (first search query, domain, inner
+  terminal command or filename) while keeping the full script in the details
+  view. A script with two main operations gets a combined title such as
+  `联网搜索 + 抓取网页`; GitHub operations keep the official GitHub brand icon,
+  including combined titles. Unrecognized, truncated or oversized scripts keep
+  the generic `执行代码` label.
+- Handle simple local helper functions and loop bindings when collecting the
+  operation order and first representative target. The script itself is never
+  executed.
+
+### Validation
+
+- Full default suite: **2,654 passed**. New code-label tests cover search,
+  extraction, terminal, HTTP, file, browser, mixed, helper, fallback and
+  history-detail cases. No live Feishu messages were sent.
+
 ## v1.77 (2026-12-17, personal fork)
 
 ### Changed — compact 12px paragraph spacing

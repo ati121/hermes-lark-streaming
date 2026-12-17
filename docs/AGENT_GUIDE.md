@@ -496,6 +496,13 @@ Hermes 上报 `terminal` 后，卡片优先显示实际程序或操作，无法�
 显示「循环执行」。按外层调用判断，不把脚本正文里的命令当成独立调用。已有明确生图标记时仍优先显示生图。
 `ls -la AI + 2 commands` 只显示「浏览目录 · AI」。忽略 Hermes 预览附带的命令计数，完整命令仍可在详情中查看。
 
+`execute_code` 和 `browser_exec` 会根据传入的脚本参数做静态识别，不执行代码、不调用模型。
+`hermes_tools.web_search` / `web_extract` / `terminal`，以及常见的 `subprocess`、`urllib.request`
+和浏览器 `new_tab` / 页面读取调用，会分别显示联网搜索、抓取网页、内部终端操作、HTTP 请求或
+浏览器操作。详情行优先显示第一条搜索词、网页域名、终端命令或文件名，完整脚本仍可在详情中查看。
+同一脚本最多显示两种主要操作的组合标题，例如「联网搜索 + 抓取网页」；仅导入未调用、代码过长、
+无法解析或没有可识别操作时保留「执行代码」。
+
 文件操作会尽量带上目标名：`cat /app/config.yaml` → 读取文件 · config.yaml，
 `rm cache.json` → 删除文件 · cache.json，`rm -rf build/` → 删除目录 · build，
 `find . -name '*.py'` → 查找文件 · *.py。目录删除按递归或目录选项判断，不访问文件系统。

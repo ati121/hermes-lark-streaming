@@ -35,6 +35,7 @@ from functools import lru_cache
 from typing import Any
 
 from ..cardkit.md import _longest_backtick_run
+from .code_labels import code_operations
 from .terminal_files import file_operation
 
 
@@ -56,6 +57,15 @@ class ToolStep:
     args: dict[str, Any] | None = None
     passive: bool = False  # Completed preparation records never own the spinner.
     display_detail: tuple[str, str] | None = None  # Immutable started arguments, formatted once.
+
+@dataclass(frozen=True)
+class _CodeLabel:
+    en: str
+    zh: str
+    emoji: str
+    detail: str = ""
+    brand: str | None = None
+
 
 @dataclass
 class ToolSession:
@@ -1267,6 +1277,96 @@ def _terminal_program_spec(name: str | None, detail: str | None, args: dict[str,
     return list(entry), resolved
 
 
+_CODE_TOOL_NAMES = frozenset({"execute_code", "browser_exec"})
+_CODE_OP_LABELS: dict[str, tuple[str, str, str]] = {
+    "web_search": ("Search", "联网搜索", "🔍"),
+    "web_extract": ("Fetch web page", "抓取网页", "🌐"),
+    "read_file": ("Read", "读取文件", "📄"),
+    "http": ("HTTP request", "HTTP 请求", "🌐"),
+    "navigate": ("Browser · Open page", "浏览器 · 打开网页", "🌐"),
+    "page": ("Browser · Read page", "浏览器 · 读取页面", "🌐"),
+}
+
+
+def _code_source(name: str | None, detail: str | None, args: dict[str, Any] | None) -> str:
+    if not name or _normalize_tool_name(name) not in _CODE_TOOL_NAMES:
+        return ""
+    if isinstance(args, dict):
+        for key in ("code", "script"):
+            value = args.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+    return detail if isinstance(detail, str) else ""
+
+
+def _code_terminal_label(command: str) -> tuple[str, str, str, str, bool]:
+    alias = _terminal_program_spec("terminal", command, {"command": command}) if command else None
+    if alias is not None:
+        zh, en, emoji = alias[1]
+        detail, _ = _step_detail(
+            ToolStep(name="terminal", status="running", detail=command, args={"command": command}), "command",
+        )
+        return en, zh, emoji, detail or _oneline_clip(command, _DETAIL_MAX_CHARS), en == "GitHub"
+    return "Terminal", "终端命令", "🖥️", _oneline_clip(command, _DETAIL_MAX_CHARS), False
+
+
+@lru_cache(maxsize=256)
+def _cached_code_label(normalized: str, code: str) -> _CodeLabel | None:
+    operations = tuple(code_operations(code, browser=normalized == "browser_exec"))
+    if not operations:
+        return None
+    if normalized == "browser_exec":
+        chosen = next((op for op in operations if op.name == "navigate"), None)
+        if chosen is None:
+            chosen = next((op for op in operations if op.name == "page"), None)
+        if chosen is None:
+            return None
+        en, zh, emoji = _CODE_OP_LABELS[chosen.name]
+        return _CodeLabel(en, zh, emoji, chosen.target)
+
+    entries: list[tuple[str, str, str, str, str | None]] = []
+    kinds: dict[str, int] = {}
+    for op in operations:
+        if op.name == "terminal":
+            en, zh, emoji, detail, github = _code_terminal_label(op.target)
+            entry = (en, zh, emoji, detail, "github" if github else None)
+        elif op.name in _CODE_OP_LABELS:
+            en, zh, emoji = _CODE_OP_LABELS[op.name]
+            target = _basename_only(op.target) if op.name == "read_file" else op.target
+            entry = (en, zh, emoji, target, None)
+        else:
+            continue
+        index = kinds.get(op.name)
+        if index is None:
+            if len(entries) == 2:
+                continue
+            kinds[op.name] = len(entries)
+            entries.append(entry)
+        elif op.name == "terminal" and entries[index][0] == "Terminal" and entry[0] != "Terminal":
+            entries[index] = entry  # Prefer a concrete inner command over an unknown one.
+    if not entries:
+        return None
+    if len(entries) == 1:
+        en, zh, emoji, detail, brand = entries[0]
+        return _CodeLabel(en, zh, emoji, detail, brand)
+    first, second = entries
+    def short(title: str) -> str:
+        return title.split(" · ", 1)[0]
+    detail = first[3] or second[3]
+    return _CodeLabel(
+        f"{short(first[0])} + {short(second[0])}", f"{short(first[1])} + {short(second[1])}",
+        first[2], detail, first[4] or second[4],
+    )
+
+
+def _code_label(name: str | None, detail: str | None = None, args: dict[str, Any] | None = None) -> _CodeLabel | None:
+    if not name:
+        return None
+    normalized = _normalize_tool_name(name)
+    code = _code_source(name, detail, args)
+    return _cached_code_label(normalized, code) if code else None
+
+
 def _merged_preview(detail: str | None) -> re.Match[str] | None:
     """Hermes reports extra commands in its one-line preview, not in shell syntax."""
     if not detail or " + " not in detail or "\n" in detail or "<<" in detail or " #" in detail:
@@ -1532,6 +1632,9 @@ def _tool_emoji(name: str | None, detail: str | None = None, args: dict[str, Any
     """
     if not name:
         return _DEFAULT_TOOL_EMOJI
+    code = _code_label(name, detail, args)
+    if code is not None:
+        return code.emoji
     aliased = _terminal_program_spec(name, detail, args)
     if aliased is not None:
         return aliased[1][2]
@@ -1556,6 +1659,9 @@ def _tool_brand(name: str | None, detail: str | None = None, args: dict[str, Any
     :func:`_tool_emoji`, so the artwork only appears on the same calls that
     would have shown the octopus — a local ``gh --version`` keeps 🖥️.
     """
+    code = _code_label(name, detail, args)
+    if code is not None:
+        return code.brand
     aliased = _terminal_program_spec(name, detail, args)
     if aliased is None:
         return None
@@ -1630,6 +1736,9 @@ def _tool_display_names(name: str | None, detail: str | None = None, args: dict[
     magpie = _magpie_mcp_spec(name, args)
     if magpie is not None:
         return magpie[1], magpie[0]
+    code = _code_label(name, detail, args)
+    if code is not None:
+        return code.en, code.zh
     aliased = _terminal_program_spec(name, detail, args)
     if aliased is not None:
         _zh, _en, _emoji = aliased[1]
@@ -1733,9 +1842,24 @@ def terminal_error_summary(result: Any) -> str:
     return text if len(text) <= 800 else text[:160] + "\n" + _tail_log(text, 635)
 
 
+def _code_step_detail(step: ToolStep, args: dict[str, Any]) -> tuple[str, str]:
+    label = _code_label(step.name, step.detail, args)
+    code = _code_source(step.name, step.detail, args)
+    detail = label.detail if label is not None and label.detail else _sanitize_detail(step.detail, None)
+    preview = _oneline_clip(detail, _DETAIL_MAX_CHARS)
+    full = code or detail
+    if not preview or not full or full == preview:
+        return preview, ""
+    if len(full) > _FULL_DETAIL_MAX_CHARS:
+        full = full[:_FULL_DETAIL_MAX_CHARS - 1] + "…"
+    return preview, full
+
+
 def _step_detail(step: ToolStep, sanitizer: str | None) -> tuple[str, str]:
     """Only take display fields, never the file contents or the complete args dict."""
     args = step.args or {}
+    if step.name and _normalize_tool_name(step.name) in _CODE_TOOL_NAMES:
+        return _code_step_detail(step, args)
     detail = _sanitize_detail(step.detail, sanitizer)
     full = detail
     if sanitizer == "path":
