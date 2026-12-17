@@ -4,6 +4,28 @@ This public changelog intentionally omits deployment topology, private service
 identifiers, production log excerpts, credentials, and environment-specific
 filesystem paths.
 
+## v1.79 (2026-12-17, personal fork)
+
+### Changed — consistent spacing for all top-level paragraphs
+
+- Treat authored blank lines between top-level headings, ordinary paragraphs,
+  horizontal rules, lists and tables as element boundaries with one 12px top
+  margin. Apply the same layout to interactive streaming and sealed cards,
+  CardKit native cards, and static cron and gateway cards.
+- Set `body.vertical_spacing` explicitly to `"0px"` on reply and static cards
+  so container spacing does not add to the authored margins. Keep the first
+  element of each card without a top margin, including after static pagination.
+- Keep blank lines inside list items, nested lists, continuations, consecutive
+  blockquotes and code fences in the same element. Preserve paired multiline
+  formatting, single newlines, CRLF and whitespace, and the 64-block spacing
+  budget.
+
+### Validation
+
+- Full default suite: **2,682 passed**. New spacing tests cover streaming and
+  sealed rendering, static chunk and page boundaries, structural exclusions
+  and the spacing budget. No live Feishu messages were sent.
+
 ## v1.78 (2026-12-17, personal fork)
 
 ### Added — semantic labels for Python and browser tool scripts

@@ -114,7 +114,7 @@ def build_streaming_card_v2(
                 "i18n_content": _t("processing"),
             },
         },
-        "body": {"elements": elements},
+        "body": {"vertical_spacing": "0px", "elements": elements},
     }
     mapped_styles = build_card_text_size_style(text_sizes)
     if mapped_styles:
@@ -319,7 +319,7 @@ def build_interactive_card_v2(
             "locales": _LOCALES,
             "summary": _build_summary(summary),
         },
-        "body": {"elements": elements},
+        "body": {"vertical_spacing": "0px", "elements": elements},
     }
     mapped_styles = build_card_text_size_style(text_sizes)
     if mapped_styles:

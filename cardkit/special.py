@@ -15,7 +15,6 @@ from .md import (
     _downgrade_tables,
     _enforce_markdown_table_budget,
     _normalize_list_markers,
-    _split_long_text,
     escape_markdown_asterisks,
     optimize_markdown_style,
     split_answer_spacing_blocks,
@@ -96,26 +95,27 @@ def normalize_clarify_choices(choices: list[str] | None) -> list[str]:
     """Normalize choice labels for display."""
     return [label for label, _ in clarify_choice_pairs(choices)]
 
-def _static_markdown_chunks(content: str) -> list[str]:
-    """Normalised, fence/table-safe markdown chunks for a static card.
-
-    The asterisk escape runs per chunk, after splitting, so every chunk it
-    sees has balanced fences.
-    """
-    normalized = _normalize_list_markers(
-        _downgrade_tables(optimize_markdown_style(content), limit=_MAX_CRON_TABLES),
-    )
-    return [escape_markdown_asterisks(chunk) for chunk in _split_long_text(normalized) if chunk.strip()]
+def _ends_paragraph(source: str, chunk: str) -> bool:
+    # A paragraph cut consumes the blank line in the rendered chunk.
+    # Synthetic closing fences must not create a paragraph inside code.
+    return source.endswith("\n\n") and source.rstrip("\n").endswith(chunk)
 
 
 def _static_markdown_elements(content: str) -> list[dict[str, Any]]:
+    normalized = _normalize_list_markers(
+        _downgrade_tables(optimize_markdown_style(content), limit=_MAX_CRON_TABLES),
+    )
     elements: list[dict[str, Any]] = []
-    for chunk in _static_markdown_chunks(content):
-        for index, block in enumerate(split_answer_spacing_blocks(chunk)):
+    gap = False
+    for source, chunk in split_markdown_source(normalized):
+        if not chunk.strip():
+            continue
+        for index, block in enumerate(split_answer_spacing_blocks(escape_markdown_asterisks(chunk))):
             element: dict[str, Any] = {"tag": "markdown", "content": block}
-            if index:
+            if index or gap:
                 element["margin"] = SPACING_TOP_MARGIN
             elements.append(element)
+        gap = _ends_paragraph(source, chunk)
     return elements
 
 
@@ -123,12 +123,16 @@ def _static_card_shell(elements: list[dict], *, streaming_mode: bool | None = No
     """schema-2.0 static card shell. streaming_mode=None keeps the key absent
     (cron/gateway cards omit it; clarify cards pin it to False)."""
     config: dict[str, Any] = {"locales": _LOCALES, "update_multi": True}
+    body: dict[str, Any] = {"elements": _enforce_markdown_table_budget(elements)}
     if streaming_mode is not None:
         config["streaming_mode"] = streaming_mode
+    else:
+        # Cron and gateway paragraphs carry their own margins. Leave clarify controls alone.
+        body["vertical_spacing"] = "0px"
     return {
         "schema": "2.0",
         "config": config,
-        "body": {"elements": _enforce_markdown_table_budget(elements)},
+        "body": body,
     }
 
 
@@ -169,8 +173,12 @@ def _static_card_pages(content: str, whole: dict[str, Any]) -> list[tuple[str, d
         return card
 
     def fragments():
+        gap = False
         for source, fragment in split_markdown_source(content):
             elements = _static_markdown_elements(fragment)
+            if gap and elements:
+                elements[0]["margin"] = SPACING_TOP_MARGIN
+            gap = _ends_paragraph(source, fragment)
             if card_fits(page(elements, first=False)):
                 yield source, elements
                 continue
@@ -188,6 +196,8 @@ def _static_card_pages(content: str, whole: dict[str, Any]) -> list[tuple[str, d
             pages.append(("".join(source_parts), page(current, first=not pages)))
             source_parts = []
             current = []
+            if elements:
+                elements[0].pop("margin", None)
         current.extend(elements)
         source_parts.append(source)
     if source_parts or not pages:

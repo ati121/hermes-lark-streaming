@@ -20,6 +20,8 @@ _MAX_CHUNK_CHARS = 2400
 # opener is code, so its ``*`` must not be escaped.
 _RE_FENCED_CODE = re.compile(r'(`{3,}|~{3,})[\s\S]*?\1|(?:^|(?<=\n)) {0,3}(?:`{3,}|~{3,})[\s\S]*\Z')
 _RE_INLINE_CODE = re.compile(r'`[^`]+`')
+_RE_MULTILINE_FONT = re.compile(r"<font\b[^<>]*>[^<>]*</font>", re.IGNORECASE)
+_RE_MULTILINE_LINK = re.compile(r"\[[^\[\]]+\]\([^()\n]+\)")
 _RE_BOLD = re.compile(r'\*{2,3}(?!\s)((?:(?!\*{2,3}).)+?)(?<!\s)\*{2,3}', re.DOTALL)
 _RE_VALID_ITALIC = re.compile(r'(?<![a-zA-Z0-9_])\*(?!\s)((?:(?!\*).)+?)(?<!\s)\*', re.DOTALL)
 _RE_UNPAIRED_ASTERISK = re.compile(r'(?<!\\)\*(?=[^\s*])')
@@ -468,14 +470,22 @@ def split_list_spacing_blocks(text: str) -> list[str]:
     inside an item stay in the same Markdown element. A single newline never
     introduces an extra margin. Fenced/indented code is not a list.
     """
+    return _split_block_spacing(text, lists_only=True)
+
+
+def _split_block_spacing(text: str, *, lists_only: bool) -> list[str]:
+    """Find blank lines without cutting Markdown structures across elements."""
+    if not re.search(r"\n[ \t]*\r?\n", text):
+        return [text]
     boundaries: set[tuple[int, int]] = set()
     # The top-level item's marker and content columns (nested items do not
     # change these). They distinguish an item continuation from a new section.
     list_indent: tuple[int, int] | None = None
     fence_char = ""
     fence_length = 0
-    spans = iter(_inline_code_ranges(text))
+    spans = iter(_inline_ranges_outside_blocks(text) if "`" in text else ())
     span = next(spans, None)
+    previous_indented = previous_quote = False
     blank_start: int | None = None
     heading_candidate = ""
     last_end = 0
@@ -489,12 +499,8 @@ def split_list_spacing_blocks(text: str) -> list[str]:
         position = start + len(prefix)
         while span is not None and span[1] <= position:
             span = next(spans, None)
-        in_span = span is not None and span[0] <= position < span[1]
+        in_span = span is not None and span[0] < position < span[1]
         fence = _RE_LIST_FENCE.match(body)
-        if fence and in_span and span[0] == position:
-            # A line-start fence takes precedence over the inline tokenizer's
-            # pairing of its opening/closing backtick runs.
-            in_span = False
         if fence_char:
             if fence:
                 run, suffix = fence.groups()
@@ -510,6 +516,15 @@ def split_list_spacing_blocks(text: str) -> list[str]:
         item = _RE_LIST_MARKER.match(body)
         if _RE_THEMATIC_BREAK.fullmatch(body) or in_span:
             item = None
+        # Check the parent before updating its indentation for a sibling item.
+        # A pipe table needs no special pass: it has no internal blank lines,
+        # and an indented table can belong to the surrounding list item.
+        indented = indent >= 4
+        quote = not indented and body[len(prefix):].startswith(">")
+        if (not lists_only and blank_start and list_indent is None and not in_span
+                and not (indented and previous_indented or quote and previous_quote)):
+            boundaries.add((blank_start, start))
+        previous_indented, previous_quote = indented, quote
         # At a blank-line boundary, a dedented non-item starts a new section.
         # Blank lines before another item or its indented body are internal.
         if list_indent is not None and not in_span and indent < list_indent[1]:
@@ -522,13 +537,16 @@ def split_list_spacing_blocks(text: str) -> list[str]:
             elif indent <= list_indent[0]:
                 list_indent = None
         if item is not None and list_indent is None and indent <= 3:
-            if blank_start is not None and (
+            if lists_only and blank_start is not None and (
                 _RE_BLOCK_HEADING.match(heading_candidate)
                 or (heading_candidate.count("**") == 2 and _RE_BOLD_HEADING.fullmatch(heading_candidate.strip()))
             ):
                 boundaries.add((blank_start, start))
             marker, gap = item.group(2, 3)
             list_indent = (indent, len((prefix + marker + gap).expandtabs(4)))
+        if item and list_indent is not None and indent < list_indent[1] + 4:
+            # A fence can start immediately after a list marker (e.g. '- ```py').
+            fence = _RE_LIST_FENCE.match(item.group(4))
         # Only the last top-level prose line before a blank can introduce a list.
         heading_candidate = body if list_indent is None and indent <= 3 and not (in_span or fence) else ""
         if fence and not in_span and (indent <= 3 or (
@@ -537,20 +555,29 @@ def split_list_spacing_blocks(text: str) -> list[str]:
             run, _ = fence.groups()
             fence_char, fence_length = run[0], len(run)
         last_end, blank_start = start + len(body), None
+    if not lists_only and boundaries:
+        # A paired style spanning a blank line must remain in one component.
+        # Walk sorted gaps and matches together instead of rescanning each paragraph.
+        gaps = sorted(boundaries)
+        for pattern in (_RE_BOLD, _RE_MULTILINE_FONT, _RE_MULTILINE_LINK):
+            matches = iter(pattern.finditer(text))
+            match = next(matches, None)
+            for gap in gaps:
+                while match and match.end() <= gap[0]:
+                    match = next(matches, None)
+                if not match:
+                    break
+                if match.start() < gap[0]:
+                    boundaries.discard(gap)
+        # Stop cutting at the budget so the tail retains its exact whitespace.
+        if len(boundaries) >= _MAX_ANSWER_SPACING_BLOCKS:
+            boundaries = set(sorted(boundaries)[:_MAX_ANSWER_SPACING_BLOCKS - 1])
     return _split_spacing_blocks(text, boundaries)
 
 
 def split_answer_spacing_blocks(text: str) -> list[str]:
-    """Combine table and list spacing, sharing one element budget."""
-    blocks = [block for table in split_table_spacing_blocks(text)
-              for block in split_list_spacing_blocks(table)]
-    if len(blocks) > _MAX_ANSWER_SPACING_BLOCKS:
-        # Preserve all remaining text in one element rather than overflowing
-        # Feishu's 200-tag limit on answers containing many short sections.
-        blocks = blocks[:_MAX_ANSWER_SPACING_BLOCKS - 1] + [
-            "\n\n".join(blocks[_MAX_ANSWER_SPACING_BLOCKS - 1:]),
-        ]
-    return blocks
+    """Give top-level paragraphs, lists and tables one shared spacing budget."""
+    return _split_block_spacing(text, lists_only=False)
 
 
 def split_table_spacing_blocks(text: str) -> list[str]:

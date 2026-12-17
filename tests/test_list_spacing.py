@@ -118,8 +118,8 @@ def test_crlf_and_whitespace_only_blank_lines_keep_content_line_endings() -> Non
 def test_list_and_table_boundaries_share_one_margin() -> None:
     source = f"{_LIST}\n\n{_TABLE}\n\n{_LIST}\n\n{_SECTION}"
     elements = build_answer_elements(source)
-    assert [el["content"] for el in elements] == [_LIST, _TABLE, _LIST, _SECTION]
-    assert [el["margin"] for el in elements] == ["0px 0px 0px 0px"] + ["12px 0px 0px 0px"] * 3
+    assert [el["content"] for el in elements] == [_LIST, _TABLE, _LIST, "📌 **一个说明**", "说明正文。"]
+    assert [el["margin"] for el in elements] == ["0px 0px 0px 0px"] + ["12px 0px 0px 0px"] * 4
 
 
 @pytest.mark.parametrize("final", [False, True])
@@ -127,8 +127,8 @@ def test_real_margin_and_device_aliases_after_normalizing_manual_bullets(final: 
     source = f"{_LIST.replace('- ', '• ')}\n\n{_SECTION}"
     sizes = {"body": {"default": "normal", "mobile": "x-large"}}
     elements = build_answer_elements(render_answer_markdown(source, final=final), text_sizes=sizes)
-    assert [el["content"] for el in elements] == [_LIST, _SECTION]
-    assert elements[1]["margin"] == "12px 0px 0px 0px"
+    assert [el["content"] for el in elements] == [_LIST, "📌 **一个说明**", "说明正文。"]
+    assert all(el["margin"] == "12px 0px 0px 0px" for el in elements[1:])
     assert all(el["text_size"] == "hls_body" for el in elements)
     assert len({el["element_id"] for el in elements}) == len(elements)
     assert all(len(el["element_id"]) <= 20 for el in elements)
@@ -145,5 +145,5 @@ def test_many_sections_stay_within_element_budget_without_losing_text() -> None:
 @pytest.mark.parametrize("builder", [build_cron_card, build_gateway_card])
 def test_static_cards_use_explicit_list_spacing(builder) -> None:
     elements = builder(f"{_LIST}\n\n{_SECTION}")["body"]["elements"]
-    assert [el["content"] for el in elements] == [_LIST, _SECTION]
-    assert elements[1]["margin"] == "12px 0px 0px 0px"
+    assert [el["content"] for el in elements] == [_LIST, "📌 **一个说明**", "说明正文。"]
+    assert all(el["margin"] == "12px 0px 0px 0px" for el in elements[1:])

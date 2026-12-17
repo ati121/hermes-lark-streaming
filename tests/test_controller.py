@@ -865,8 +865,9 @@ class TestLinearDispatch:
             card = ctrl._build_interactive_linear_card(session, final=final)
             answer = [el for el in card["body"]["elements"]
                       if el.get("element_id", "").startswith(ANSWER_ELEMENT_ID)]
-            assert [el["content"] for el in answer] == ["- 第一项\n- 第二项", section]
-            assert answer[1]["margin"] == "12px 0px 0px 0px"
+            assert card["body"]["vertical_spacing"] == "0px"
+            assert [el["content"] for el in answer] == ["- 第一项\n- 第二项", "📌 **说明**", "说明正文"]
+            assert all(el["margin"] == "12px 0px 0px 0px" for el in answer[1:])
 
     def test_cardkit_seal_inserts_list_spacing_without_changing_answer_tag(self) -> None:
         ctrl = _setup_ctrl(linear=True)
@@ -886,8 +887,8 @@ class TestLinearDispatch:
                          if a["action"] == "add_elements"
                          and a["params"]["target_element_id"] == ANSWER_ELEMENT_ID)
         assert additions["type"] == "insert_after"
-        assert additions["elements"][0]["content"] == "📌 **说明**\n\n说明正文"
-        assert additions["elements"][0]["margin"] == "12px 0px 0px 0px"
+        assert [el["content"] for el in additions["elements"]] == ["📌 **说明**", "说明正文"]
+        assert all(el["margin"] == "12px 0px 0px 0px" for el in additions["elements"])
 
     def test_colored_heading_before_list_in_stream_and_cardkit_seal(self) -> None:
         ctrl = _setup_ctrl(linear=True)
