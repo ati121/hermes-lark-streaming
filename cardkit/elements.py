@@ -1189,7 +1189,7 @@ def _build_error_panel(
     error_message: str,
     *,
     is_aborted: bool = False,
-    expanded: bool = True,
+    expanded: bool = False,
     card_trace_id: str = "",
     text_sizes: Mapping[str, Any] | None = None,
 ) -> dict:
@@ -1349,7 +1349,7 @@ def build_preservative_seal_actions(
     # Error/interrupt panel.
     if error_message:
         actions.append(_insert_before([_build_error_panel(
-            error_message, is_aborted=is_aborted, expanded=True,
+            error_message, is_aborted=is_aborted, expanded=False,
             card_trace_id=card_trace_id,
             text_sizes=text_sizes,
         )]))

@@ -4,6 +4,21 @@ This public changelog intentionally omits deployment topology, private service
 identifiers, production log excerpts, credentials, and environment-specific
 filesystem paths.
 
+## v1.76 (2026-12-17, personal fork)
+
+### Changed — error and interrupt panels start collapsed
+
+- Keep the red Error (or orange Interrupted) marker visible while the details
+  start folded, so a failure no longer takes over the card. Click the panel to
+  open the full error message, technical details and debug ID when needed.
+- Explicit `expanded=True` still opens a panel. The background review panel,
+  execution panel and ordinary reply layout are unchanged.
+
+### Validation
+
+- Full default suite: **2,640 passed**; final card suite: **189 passed**.
+  No live Feishu messages were sent.
+
 ## v1.75 (2026-12-17, personal fork)
 
 ### Fixed — spacing between headings and lists

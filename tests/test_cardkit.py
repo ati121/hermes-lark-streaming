@@ -371,7 +371,7 @@ class TestBuildErrorPanel:
         assert panel["tag"] == "collapsible_panel"
         assert "Error" in panel["header"]["title"]["content"]
         assert panel["border"]["color"] == "red"
-        assert panel["expanded"] is True
+        assert panel["expanded"] is False
 
     def test_aborted_panel_structure(self) -> None:
         panel = _build_error_panel("stopped by user", is_aborted=True)
@@ -385,13 +385,15 @@ class TestBuildErrorPanel:
         assert inner["tag"] == "markdown"
         assert "my error detail" in inner["content"]
 
-    def test_expanded_default_true(self) -> None:
+    def test_expanded_default_false(self) -> None:
         panel = _build_error_panel("err")
-        assert panel["expanded"] is True
+        assert panel["expanded"] is False
 
     def test_custom_expanded(self) -> None:
-        panel = _build_error_panel("err", expanded=False)
-        assert panel["expanded"] is False
+        collapsed = _build_error_panel("err", expanded=False)
+        assert collapsed["expanded"] is False
+        expanded = _build_error_panel("err", expanded=True)
+        assert expanded["expanded"] is True
 
 
 # --- 数字格式化 ---
