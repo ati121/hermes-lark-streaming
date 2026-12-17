@@ -72,7 +72,7 @@ _AUTH_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 _SECRET_FLAG_RE = re.compile(
-    r'((?:^|[\s"\'`])(--?[A-Za-z0-9][A-Za-z0-9-]*)(=|\s+)("(?:[^"]*)"|\'(?:[^\']*)\'|[^\s"\'`]+))'
+    r'(^|[\s"\'`])(--?[A-Za-z0-9][A-Za-z0-9-]*)(=|\s+)("(?:[^"]*)"|\'(?:[^\']*)\'|[^\s"\'`]+)'
 )
 
 def redact_inline_secrets(value: str) -> str:
@@ -808,6 +808,388 @@ def _terminal_image_spec(command: str) -> tuple[list[str], tuple[str, str, str]]
     return help_match
 
 
+# Shell boilerplate segments that set up environment/directory before the real
+# work begins; skip them when deciding which program represents the command.
+_TERMINAL_PREFIX_SEGMENTS = frozenset({
+    "cd", "export", "set", "unset", "umask", "ulimit", "source", ".", "pushd", "popd",
+})
+# Control-flow keywords / function definitions whose body may not execute.
+_SHELL_CONTROL_KEYWORDS = frozenset({
+    "if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done",
+    "case", "esac", "function", "select", "{", "}",
+})
+_PYTHON_BIN_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)?)?|py)(?:\.exe)?$", re.IGNORECASE)
+_PYTHON_ARG_FLAGS = frozenset({"-W", "-X"})
+_SSH_ARG_FLAGS = frozenset({
+    "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l",
+    "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w",
+})
+_GIT_ARG_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"})
+_DOCKER_ARG_FLAGS = frozenset({"-H", "--host", "--context", "--config", "-l", "--log-level"})
+_SAFE_LABEL_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:@\-]{1,48}$")
+_SAFE_SUBCMD_RE = re.compile(r"^[a-z][a-z0-9-]{0,20}$")
+
+# Simple program -> (zh, en, emoji) mapping for common non-wrapper CLI tools.
+_TERMINAL_SIMPLE_SPECS: dict[str, tuple[str, str, str]] = {
+    # Network speed / probe / diagnostics
+    "speedtest": ("网络测速", "Speed test", "📶"),
+    "speedtest-cli": ("网络测速", "Speed test", "📶"),
+    "librespeed-cli": ("网络测速", "Speed test", "📶"),
+    "fast": ("网络测速", "Speed test", "📶"),
+    "iperf": ("网络测速", "Speed test", "📶"),
+    "iperf3": ("网络测速", "Speed test", "📶"),
+    "ookla": ("网络测速", "Speed test", "📶"),
+    "ping": ("Ping 测速", "Ping", "📶"),
+    "ping6": ("Ping 测速", "Ping", "📶"),
+    "fping": ("Ping 测速", "Ping", "📶"),
+    "tcping": ("Ping 测速", "Ping", "📶"),
+    "mtr": ("路由追踪", "Traceroute", "📶"),
+    "traceroute": ("路由追踪", "Traceroute", "📶"),
+    "tracepath": ("路由追踪", "Traceroute", "📶"),
+    "tracert": ("路由追踪", "Traceroute", "📶"),
+    "dig": ("网络诊断 · dig", "Network · dig", "🌐"),
+    "nslookup": ("网络诊断 · nslookup", "Network · nslookup", "🌐"),
+    "whois": ("网络诊断 · whois", "Network · whois", "🌐"),
+    "nmap": ("网络诊断 · nmap", "Network · nmap", "🌐"),
+    "nc": ("网络诊断 · nc", "Network · nc", "🌐"),
+    "netcat": ("网络诊断 · netcat", "Network · netcat", "🌐"),
+    "ss": ("网络诊断 · ss", "Network · ss", "🌐"),
+    "netstat": ("网络诊断 · netstat", "Network · netstat", "🌐"),
+    # Remote transfer & HTTP
+    "scp": ("SCP 传输", "SCP", "📡"),
+    "sftp": ("SFTP 传输", "SFTP", "📡"),
+    "rsync": ("Rsync 同步", "Rsync", "🔄"),
+    "curl": ("HTTP 请求", "HTTP request", "🌐"),
+    "http": ("HTTP 请求", "HTTP request", "🌐"),
+    "xh": ("HTTP 请求", "HTTP request", "🌐"),
+    "wget": ("下载文件", "Download", "⬇️"),
+    "aria2c": ("下载文件", "Download", "⬇️"),
+    # Shells, builds and deployment
+    "pwsh": ("PowerShell", "PowerShell", "🖥️"),
+    "powershell": ("PowerShell", "PowerShell", "🖥️"),
+    "go": ("Go 工具链", "Go", "🛠️"),
+    "cargo": ("Rust · Cargo", "Rust · Cargo", "🦀"),
+    "make": ("Make 构建", "Make", "🛠️"),
+    "terraform": ("Terraform", "Terraform", "🛠️"),
+    "ansible": ("Ansible", "Ansible", "🛠️"),
+    "ansible-playbook": ("Ansible 剧本", "Ansible playbook", "🛠️"),
+    # Testing / linting
+    "pytest": ("Pytest 测试", "Pytest", "🧪"),
+    "vitest": ("Vitest 测试", "Vitest", "🧪"),
+    "jest": ("Jest 测试", "Jest", "🧪"),
+    "ruff": ("代码检查 · ruff", "Lint · ruff", "🔍"),
+    "flake8": ("代码检查 · flake8", "Lint · flake8", "🔍"),
+    "mypy": ("代码检查 · mypy", "Lint · mypy", "🔍"),
+    "pyright": ("代码检查 · pyright", "Lint · pyright", "🔍"),
+    "eslint": ("代码检查 · eslint", "Lint · eslint", "🔍"),
+    "tsc": ("类型检查 · tsc", "Typecheck · tsc", "🔍"),
+    # Package managers
+    "pip": ("Pip 包管理", "Pip", "📦"),
+    "pip3": ("Pip 包管理", "Pip", "📦"),
+    "poetry": ("包管理 · poetry", "Package · poetry", "📦"),
+    "conda": ("包管理 · conda", "Package · conda", "📦"),
+    "npm": ("包管理 · npm", "Package · npm", "📦"),
+    "pnpm": ("包管理 · pnpm", "Package · pnpm", "📦"),
+    "yarn": ("包管理 · yarn", "Package · yarn", "📦"),
+    "brew": ("包管理 · brew", "Package · brew", "📦"),
+    "apt": ("包管理 · apt", "Package · apt", "📦"),
+    "apt-get": ("包管理 · apt-get", "Package · apt-get", "📦"),
+    "apk": ("包管理 · apk", "Package · apk", "📦"),
+    # Containers / orchestration
+    "docker-compose": ("Docker Compose", "Docker Compose", "🐳"),
+    "kubectl": ("Kubernetes", "Kubernetes", "☸️"),
+    "helm": ("Helm", "Helm", "☸️"),
+    # Media / database / services
+    "ffmpeg": ("媒体处理 · ffmpeg", "Media · ffmpeg", "🎬"),
+    "ffprobe": ("媒体处理 · ffprobe", "Media · ffprobe", "🎬"),
+    "yt-dlp": ("媒体下载 · yt-dlp", "Download · yt-dlp", "🎬"),
+    "magick": ("图像处理 · magick", "Image · magick", "🖼️"),
+    "sqlite3": ("数据库 · sqlite3", "Database · sqlite3", "🗄️"),
+    "psql": ("数据库 · psql", "Database · psql", "🗄️"),
+    "mysql": ("数据库 · mysql", "Database · mysql", "🗄️"),
+    "redis-cli": ("数据库 · redis", "Database · redis", "🗄️"),
+    "mongosh": ("数据库 · mongo", "Database · mongo", "🗄️"),
+    "systemctl": ("服务管理 · systemctl", "Service · systemctl", "⚙️"),
+    "journalctl": ("服务日志 · journalctl", "Logs · journalctl", "⚙️"),
+    "pm2": ("服务管理 · pm2", "Service · pm2", "⚙️"),
+    "supervisorctl": ("服务管理 · supervisor", "Service · supervisor", "⚙️"),
+}
+
+
+_WRAPPER_VALUE_FLAGS = {
+    "sudo": {"-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt", "-C", "-D"},
+    "env": {"-u", "--unset", "-C", "--chdir"},
+    "nice": {"-n", "--adjustment"},
+    "timeout": {"-k", "-s", "--kill-after", "--signal"},
+    "sshpass": {"-p", "-f", "-d", "-P"},
+}
+_UV_RUN_VALUE_FLAGS = {
+    "--with", "--with-editable", "--with-requirements", "--python", "-p", "--project",
+    "--directory", "--package", "--group", "--extra", "--env-file", "--index", "--index-url",
+}
+
+
+def _skip_options(tokens: list[str], i: int, value_flags: set[str]) -> int:
+    """Skip known separate values as well as attached options and the -- separator."""
+    while i < len(tokens) and tokens[i].startswith("-"):
+        flag = tokens[i]
+        i += 1
+        if flag == "--":
+            break
+        if flag in value_flags:
+            i += 1
+    return i
+
+
+def _strip_program_wrappers(tokens: list[str], variables: dict[str, str]) -> int:
+    """Advance past leading env assignments and wrapper commands (sudo/env/timeout)."""
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if _ENV_ASSIGN_RE.match(token):
+            key, _, value = token.partition("=")
+            variables[key] = value
+            i += 1
+            continue
+        base = os.path.basename(_resolve_var_token(token, variables).replace("\\", "/")).lower().removesuffix(".exe")
+        if base not in _COMMAND_WRAPPERS and base not in _WRAPPER_VALUE_FLAGS:
+            break
+        i = _skip_options(tokens, i + 1, _WRAPPER_VALUE_FLAGS.get(base, set()))
+        if base == "timeout" and i < len(tokens) and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", tokens[i]):
+            i += 1
+    return i
+
+
+def _is_usable_label_token(token: str) -> bool:
+    if not token or token.startswith(("-", "$")) or token.endswith("..."):
+        return False
+    return bool(_SAFE_LABEL_TOKEN_RE.fullmatch(token))
+
+
+def _classify_python_call(
+    raw_prog: str, rest: list[str], variables: dict[str, str],
+) -> tuple[list[str], tuple[str, str, str]]:
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok in _PYTHON_SCRIPT_FLAGS:
+            i += 1
+            continue
+        if tok in _PYTHON_ARG_FLAGS:
+            i += 2
+            continue
+        if tok == "-m" and i + 1 < len(rest):
+            mod = rest[i + 1].strip()
+            mod_lower = mod.lower()
+            if mod_lower == "pytest":
+                return [raw_prog, mod], ("Pytest 测试", "Pytest", "🧪")
+            if mod_lower in ("pip", "pip3"):
+                return [raw_prog, mod], ("Pip 包管理", "Pip", "📦")
+            if mod_lower == "unittest":
+                return [raw_prog, mod], ("单元测试", "Unittest", "🧪")
+            if _is_usable_label_token(mod):
+                return [raw_prog, mod], (f"Python · {mod}", f"Python · {mod}", "🐍")
+            return [raw_prog], ("Python", "Python", "🐍")
+        if tok == "-c":
+            return [raw_prog], ("Python 代码", "Python inline", "🐍")
+        if tok.startswith("-"):
+            return [raw_prog], ("Python", "Python", "🐍")
+        resolved = _resolve_var_token(tok, variables)
+        if resolved.startswith("$") or resolved.endswith("..."):
+            return [raw_prog], ("Python", "Python", "🐍")
+        script = os.path.basename(resolved.replace("\\", "/"))
+        if _is_usable_label_token(script):
+            return [raw_prog, script], (f"Python · {script}", f"Python · {script}", "🐍")
+        return [raw_prog], ("Python", "Python", "🐍")
+    return [raw_prog], ("Python", "Python", "🐍")
+
+
+def _classify_ssh_call(
+    raw_prog: str, rest: list[str], variables: dict[str, str],
+) -> tuple[list[str], tuple[str, str, str]]:
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok.startswith("$"):
+            resolved = _resolve_var_token(tok, variables)
+            if resolved.startswith("-"):
+                i += 1
+                continue
+            tok = resolved
+        if tok == "--":
+            i += 1
+            if i >= len(rest):
+                break
+            tok = _resolve_var_token(rest[i], variables)
+        elif tok in _SSH_ARG_FLAGS:
+            i += 2
+            continue
+        elif tok.startswith("-"):
+            i += 1
+            continue
+        target = tok.rsplit("@", 1)[-1].strip("[]")
+        if _is_usable_label_token(target):
+            return [raw_prog], (f"SSH · {target}", f"SSH · {target}", "🔐")
+        break
+    return [raw_prog], ("SSH 远程", "SSH", "🔐")
+
+
+def _classify_subcommand_cli(
+    raw_prog: str,
+    rest: list[str],
+    *,
+    brand: str,
+    emoji: str,
+    arg_flags: frozenset[str],
+    compose_two_words: bool = False,
+) -> tuple[list[str], tuple[str, str, str]]:
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok in arg_flags:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        sub = tok.lower()
+        if _SAFE_SUBCMD_RE.fullmatch(sub):
+            if compose_two_words and sub == "compose":
+                j = i + 1
+                while j < len(rest) and rest[j].startswith("-"):
+                    j += 1
+                if j < len(rest) and _SAFE_SUBCMD_RE.fullmatch(rest[j].lower()):
+                    sub = f"compose {rest[j].lower()}"
+            label = f"{brand} · {sub}"
+            return [raw_prog], (label, label, emoji)
+        break
+    return [raw_prog], (brand, brand, emoji)
+
+
+def _classify_node_call(
+    raw_prog: str, prog_lower: str, rest: list[str], variables: dict[str, str],
+) -> tuple[list[str], tuple[str, str, str]]:
+    brand = {"node": "Node", "tsx": "TSX", "ts-node": "ts-node", "bun": "Bun", "deno": "Deno"}.get(prog_lower, "Node")
+    for tok in rest:
+        if tok.startswith("-"):
+            continue
+        resolved = _resolve_var_token(tok, variables)
+        script = os.path.basename(resolved.replace("\\", "/"))
+        if _is_usable_label_token(script) and script.lower().endswith((".js", ".mjs", ".cjs", ".ts", ".mts")):
+            return [raw_prog, script], (f"{brand} · {script}", f"{brand} · {script}", "🟢")
+        break
+    return [raw_prog], (brand, brand, "🟢")
+
+
+def _classify_shell_script(
+    raw_prog: str, rest: list[str], variables: dict[str, str],
+) -> tuple[list[str], tuple[str, str, str]] | None:
+    for tok in rest:
+        if tok in ("-c", "-s"):
+            return None
+        if tok.startswith("-"):
+            continue
+        resolved = _resolve_var_token(tok, variables)
+        script = os.path.basename(resolved.replace("\\", "/"))
+        if _is_usable_label_token(script) and script.lower().endswith((".sh", ".bash", ".zsh")):
+            return [raw_prog, script], (f"脚本 · {script}", f"Script · {script}", "📜")
+        return None
+    return None
+
+
+def _classify_segment_tokens(
+    tokens: list[str], variables: dict[str, str], *, depth: int = 0,
+) -> tuple[list[str], tuple[str, str, str]] | None:
+    if not tokens or depth > 4:
+        return None
+    if tokens[0] in _SHELL_CONTROL_KEYWORDS or tokens[0].endswith("()"):
+        return None
+    if tokens[0] == "export":
+        for tok in tokens[1:]:
+            if _ENV_ASSIGN_RE.match(tok):
+                key, _, value = tok.partition("=")
+                variables[key] = value
+        return None
+    i = _strip_program_wrappers(tokens, variables)
+    if i >= len(tokens):
+        return None
+    resolved_prog = _resolve_var_token(tokens[i], variables)
+    if resolved_prog.startswith("$"):
+        return None
+    raw_prog = os.path.basename(resolved_prog.replace("\\", "/"))
+    prog = raw_prog.lower().removesuffix(".exe")
+    if not prog or prog in _TERMINAL_PREFIX_SEGMENTS:
+        return None
+    rest = tokens[i + 1:]
+
+    if _PYTHON_BIN_RE.fullmatch(prog):
+        return _classify_python_call(raw_prog, rest, variables)
+    if prog.endswith(".py") and _is_usable_label_token(raw_prog):
+        return [raw_prog], (f"Python · {raw_prog}", f"Python · {raw_prog}", "🐍")
+    if prog == "ssh":
+        return _classify_ssh_call(raw_prog, rest, variables)
+    if prog == "git":
+        return _classify_subcommand_cli(raw_prog, rest, brand="Git", emoji="🌿", arg_flags=_GIT_ARG_FLAGS)
+    if prog in ("docker", "podman"):
+        return _classify_subcommand_cli(
+            raw_prog, rest, brand="Docker" if prog == "docker" else "Podman",
+            emoji="🐳", arg_flags=_DOCKER_ARG_FLAGS, compose_two_words=True,
+        )
+    if prog == "uv":
+        if rest and rest[0] == "run" and len(rest) > 1:
+            start = _skip_options(rest, 1, _UV_RUN_VALUE_FLAGS)
+            inner = _classify_segment_tokens(rest[start:], variables, depth=depth + 1)
+            if inner is not None:
+                return [raw_prog, "run", *inner[0]], inner[1]
+        return [raw_prog], ("包管理 · uv", "Package · uv", "📦")
+    if prog in ("node", "tsx", "ts-node", "bun", "deno"):
+        return _classify_node_call(raw_prog, prog, rest, variables)
+    if prog in ("bash", "sh", "zsh"):
+        # Only -c's next argument is executable shell text, not the positional
+        # arguments after it. Never evaluate the string or expand substitutions.
+        for index, flag in enumerate(rest):
+            if flag in ("--login", "--noprofile", "--norc"):
+                continue
+            if not re.fullmatch(r"-[leuxic]+", flag):
+                break
+            if "c" in flag:
+                if index + 1 >= len(rest):
+                    return None
+                return _terminal_semantic_spec(rest[index + 1], depth=depth + 1)
+        return _classify_shell_script(raw_prog, rest, variables)
+    if prog.endswith((".sh", ".bash", ".zsh")) and _is_usable_label_token(raw_prog):
+        return [raw_prog], (f"脚本 · {raw_prog}", f"Script · {raw_prog}", "📜")
+    simple = _TERMINAL_SIMPLE_SPECS.get(prog)
+    if simple is not None:
+        return [raw_prog], simple
+    return None
+
+
+def _terminal_semantic_spec(command: str, *, depth: int = 0) -> tuple[list[str], tuple[str, str, str]] | None:
+    """Classify everyday terminal commands (python, ssh, speedtest, git, docker…).
+
+    Uses ``_image_command_segments`` so heredocs, command substitutions, quoted
+    strings, comments, and shell control-flow blocks are never misread as real
+    invocations.
+    """
+    if depth > 4:
+        return None
+    # POSIX shlex would otherwise eat backslashes in unquoted Windows paths.
+    command = re.sub(r"(?<!\S)[A-Za-z]:\\[^\s;|&'\"]+", lambda m: m[0].replace("\\", "/"), command)
+    segments = _image_command_segments(command)
+    if not segments:
+        return None
+    for tokens in segments:
+        if tokens and (tokens[0] in _SHELL_CONTROL_KEYWORDS or tokens[0].endswith("()")):
+            return None
+    variables: dict[str, str] = {}
+    for tokens in segments:
+        spec = _classify_segment_tokens(tokens, variables, depth=depth)
+        if spec is not None:
+            return spec
+    return None
+
+
 def _terminal_program_spec_for_command(command: str) -> tuple[list[str], tuple[str, str, str]] | None:
     """Resolve a command line to a listed program — split out so it can be cached."""
     image = _terminal_image_spec(command)
@@ -816,15 +1198,16 @@ def _terminal_program_spec_for_command(command: str) -> tuple[list[str], tuple[s
     for entry, rest in _command_invocations(command):
         # The script (if any) is the more specific name; try it first.
         for candidate in reversed(entry):
-            if candidate.lower() in _PARSEHUB_PROGRAMS:
+            program = candidate.lower().removesuffix(".exe")
+            if program in _PARSEHUB_PROGRAMS:
                 return entry, _parsehub_spec(rest)
-            spec = _lookup_terminal_program(candidate)
+            spec = _lookup_terminal_program(program)
             if spec is None:
                 continue
-            if candidate.lower() == "gh" and _gh_is_local_only(rest):
+            if program == "gh" and _gh_is_local_only(rest):
                 continue
             return entry, spec
-    return None
+    return _terminal_semantic_spec(command)
 
 
 @lru_cache(maxsize=512)
@@ -1490,7 +1873,7 @@ class ToolUseTracker:
                             detail = _oneline_clip(_strip_leading_program(_sanitize_detail(command, sanitizer), aliased[0], variables))
                         else:
                             detail = _strip_leading_program(detail, aliased[0], variables)
-                if any(token.lower() in _PARSEHUB_PROGRAMS for token in aliased[0]):
+                if any(token.lower().removesuffix(".exe") in _PARSEHUB_PROGRAMS for token in aliased[0]):
                     detail = _strip_parsehub_verb(detail)
             steps.append(
                 {

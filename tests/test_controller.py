@@ -127,7 +127,7 @@ async def test_card_session_flush_uses_supplied_event_loop() -> None:
 
 
 @pytest.mark.asyncio
-async def test_model_activity_moves_waiting_card_to_thinking() -> None:
+async def test_model_activity_moves_waiting_card_to_tool_preparing() -> None:
     ctrl = StreamCardController()
     _enable(ctrl)
     session = CardSession("msg_activity", "chat", asyncio.get_running_loop())
@@ -142,7 +142,8 @@ async def test_model_activity_moves_waiting_card_to_thinking() -> None:
             source="tool.generating:terminal",
         )
 
-    assert session._response_phase == "thinking"
+    assert session._response_phase == "tool_preparing"
+    assert session._preparing_tool_name == "terminal"
     schedule.assert_called_once_with(session, force=True)
 
 
@@ -202,7 +203,7 @@ async def test_model_activity_wins_race_with_compression_completion() -> None:
         )
         ctrl.on_compression_completed(message_id=session.message_id)
 
-    assert session._response_phase == "thinking"
+    assert session._response_phase == "responding"
     assert session._compression_previous_phase is None
     assert schedule.call_args_list == [
         mock_call(session, force=True),
@@ -210,7 +211,7 @@ async def test_model_activity_wins_race_with_compression_completion() -> None:
     ]
 
 
-def test_model_activity_rebuilds_interactive_card_with_thinking_status() -> None:
+def test_model_activity_rebuilds_interactive_card_with_responding_status() -> None:
     ctrl = _setup_ctrl(linear=True)
     session = _make_session("msg_interactive_activity", linear=True)
     session.interactive_mode = True
@@ -228,7 +229,7 @@ def test_model_activity_rebuilds_interactive_card_with_thinking_status() -> None
         element for element in card["body"]["elements"]
         if element.get("element_id") == _LOADING_ELEMENT_ID
     )
-    assert _row_text(spinner)["i18n_content"]["zh_cn"].endswith("模型思考中...")
+    assert _row_text(spinner)["i18n_content"]["zh_cn"].endswith("模型处理中...")
 
 
 def test_compression_rebuilds_interactive_card_with_compressing_status() -> None:
@@ -277,7 +278,7 @@ def test_worker_first_activity_immediately_updates_interactive_card() -> None:
                 if element.get("element_id") == _LOADING_ELEMENT_ID
             )
             assert _row_text(spinner)["i18n_content"]["zh_cn"].endswith(
-                "模型思考中..."
+                "模型处理中..."
             )
         except BaseException as exc:
             update_error.append(exc)
@@ -302,7 +303,7 @@ def test_worker_first_activity_immediately_updates_interactive_card() -> None:
         )
         assert updated.wait(1.0), "worker callback did not wake the card event loop"
         assert update_error == []
-        assert session._response_phase == "thinking"
+        assert session._response_phase == "responding"
     finally:
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=1.0)
@@ -746,8 +747,8 @@ class TestLinearDispatch:
         assert session._response_phase == "thinking"
         schedule.assert_called_once_with(session, force=True)
 
-    def test_whitespace_answer_delta_enters_thinking(self) -> None:
-        """Invisible upstream output still advances the response phase."""
+    def test_whitespace_answer_delta_enters_responding(self) -> None:
+        """Invisible non-reasoning upstream output leaves waiting without claiming thinking."""
         ctrl = _setup_ctrl()
         session = _make_session("msg_whitespace_answer", linear=True)
         ctrl._sessions["msg_whitespace_answer"] = session
@@ -755,11 +756,37 @@ class TestLinearDispatch:
         with patch.object(ctrl, "_schedule_linear_flush") as schedule:
             ctrl.on_answer(message_id="msg_whitespace_answer", text="\n")
 
-        assert session._response_phase == "thinking"
+        assert session._response_phase == "responding"
         assert session.unified_state is not None
         assert session.unified_state.answer_text == "\n"
         assert session.unified_state.answer_dirty is True
         schedule.assert_called_once_with(session, force=True)
+
+    def test_whitespace_during_answer_stays_in_answer_phase(self) -> None:
+        ctrl = _setup_ctrl()
+        session = _make_session("msg_ws_in_answer", linear=True)
+        ctrl._sessions["msg_ws_in_answer"] = session
+
+        with patch.object(ctrl, "_schedule_linear_flush"):
+            ctrl.on_answer(message_id="msg_ws_in_answer", text="第一段")
+            assert session._response_phase == "answer"
+            ctrl.on_answer(message_id="msg_ws_in_answer", text="\n\n")
+            assert session._response_phase == "answer"
+
+    def test_think_open_and_close_tags_transition_truthfully(self) -> None:
+        ctrl = _setup_ctrl()
+        session = _make_session("msg_think_tags", linear=True)
+        ctrl._sessions["msg_think_tags"] = session
+
+        with patch.object(ctrl, "_schedule_linear_flush"):
+            ctrl.on_answer(message_id="msg_think_tags", text="<think>")
+            assert session._response_phase == "thinking"
+            ctrl.on_answer(message_id="msg_think_tags", text="分析一下")
+            assert session._response_phase == "thinking"
+            ctrl.on_answer(message_id="msg_think_tags", text="</think>")
+            assert session._response_phase == "responding"
+            ctrl.on_answer(message_id="msg_think_tags", text="最终答案")
+            assert session._response_phase == "answer"
 
     @pytest.mark.parametrize("chunking", ["whole", "boundaries", "lines", "characters"])
     def test_answer_stream_keeps_blank_lines_around_table(self, chunking: str) -> None:
@@ -1472,10 +1499,12 @@ class TestDoUnifiedFlush:
             if a["action"] == "partial_update_element"
             and a["params"]["element_id"] == _LOADING_ELEMENT_ID
         )
-        # A partial update may not change the tag, so the row keeps its
-        # column_set shape; it resends the whole row instead.
+        # CardKit partial_update_element forbids top-level tag (error 300312)
+        # and treats element_id as a rename; the row resends its mutable
+        # column_set fields (columns/margin/flex_mode) without them.
         element = update["params"]["partial_element"]
-        assert element["tag"] == "column_set"
+        assert "tag" not in element
+        assert "element_id" not in element
         partial = _row_text(element)
         assert partial["i18n_content"]["zh_cn"] == "  💭 模型思考中..."
         assert session._loading_status_key == "model_thinking"
@@ -1534,14 +1563,8 @@ class TestDoUnifiedFlush:
         assert schedule.call_args_list == [mock_call(session)]
 
     @pytest.mark.asyncio
-    async def test_model_thinking_survives_the_flush_that_renders_content(self) -> None:
-        """核心回归：思考中状态不能在写上去的同一次 flush 里被撤掉.
-
-        v1.6.9 把状态写进 ``context_loading_hint``，而那个元素恰好在渲染首屏
-        内容的同一次 flush 里被 ``delete_elements`` 删除——推上去的文案随元素
-        一起消失，用户看到的是从 等待上游模型响应 直接跳到答案。改由常驻到
-        封盘的 spinner 行承载后，这里断言它确实活了下来。
-        """
+    async def test_model_answering_survives_the_flush_that_renders_content(self) -> None:
+        """核心回归：正文输出时 spinner 显示 正在生成回复，且不能在同一次 flush 里被删掉."""
         ctrl = _setup_ctrl()
         session = _make_session("msg_answer_hint", linear=True)
         session.state = STREAMING
@@ -1554,14 +1577,14 @@ class TestDoUnifiedFlush:
         await ctrl._do_unified_flush(session)
 
         actions = _all_batch_actions(ctrl)
-        thinking = [
+        answering = [
             a for a in actions
             if a["action"] == "partial_update_element"
             and a["params"].get("element_id") == _LOADING_ELEMENT_ID
             and _row_text(a["params"]["partial_element"])
-            .get("i18n_content", {}).get("zh_cn", "").endswith("模型思考中...")
+            .get("i18n_content", {}).get("zh_cn", "").endswith("正在生成回复...")
         ]
-        assert thinking, "spinner 行从未收到 模型思考中"
+        assert answering, "spinner 行从未收到 正在生成回复"
 
         deleted = {
             eid
@@ -1569,11 +1592,9 @@ class TestDoUnifiedFlush:
             if a["action"] == "delete_elements"
             for eid in a["params"]["element_ids"]
         }
-        assert _LOADING_ELEMENT_ID not in deleted, (
-            "承载 模型思考中 的元素在同一次 flush 里就被删了 —— 正是 v1.6.9 的 bug"
-        )
+        assert _LOADING_ELEMENT_ID not in deleted
         assert _LOADING_ELEMENT_ID in session.existing_elements
-        assert session._loading_status_key == "model_thinking"
+        assert session._loading_status_key == "model_answering"
 
     @pytest.mark.asyncio
     async def test_waiting_hint_dropped_once_spinner_owns_the_status(self) -> None:
@@ -1627,8 +1648,8 @@ class TestDoUnifiedFlush:
         assert _LOADING_HINT_ELEMENT_ID in session.existing_elements
 
     @pytest.mark.asyncio
-    async def test_spinner_returns_to_thinking_after_a_tool_finishes(self) -> None:
-        """工具跑完、答案接上时，spinner 从工具名切回 模型思考中."""
+    async def test_spinner_switches_to_answering_after_a_tool_finishes(self) -> None:
+        """工具跑完、答案接上时，spinner 从工具名切到 正在生成回复."""
         ctrl = _setup_ctrl()
         session = _make_session("msg_tool_answer", linear=True)
         session.state = STREAMING
@@ -1652,11 +1673,35 @@ class TestDoUnifiedFlush:
         await ctrl._do_unified_flush(session)
 
         assert session._loading_label is None
-        assert session._loading_status_key == "model_thinking"
+        assert session._loading_status_key == "model_answering"
 
     @pytest.mark.asyncio
-    async def test_creation_snapshot_opens_on_thinking_after_first_answer(self) -> None:
-        """卡片创建晚于上游首字时，直接以 模型思考中 开场，不挂等待提示."""
+    async def test_spinner_shows_tool_preparing_after_thinking(self) -> None:
+        """真实思考结束后生成工具参数时，spinner 切到 准备调用 <工具>."""
+        ctrl = _setup_ctrl()
+        session = _make_session("msg_tool_prep", linear=True)
+        session.state = STREAMING
+        session.card_id = "card_tool_prep"
+        session.existing_elements = {_LOADING_HINT_ELEMENT_ID, _LOADING_ELEMENT_ID}
+        ctrl._sessions["msg_tool_prep"] = session
+
+        ctrl.on_reasoning(message_id="msg_tool_prep", text="先查一下文件")
+        await ctrl._do_unified_flush(session)
+        assert session._loading_status_key == "model_thinking"
+
+        ctrl.on_model_activity(message_id="msg_tool_prep", source="tool.generating:read_file")
+        await ctrl._do_unified_flush(session)
+        assert session._loading_label == ("Preparing Read...", "准备调用 读取文件...")
+        assert session._loading_status_key is None
+
+        ctrl.on_model_activity(message_id="msg_tool_prep", source="tool.generating:unknown")
+        await ctrl._do_unified_flush(session)
+        assert session._loading_label is None
+        assert session._loading_status_key == "preparing_tool_generic"
+
+    @pytest.mark.asyncio
+    async def test_creation_snapshot_opens_on_answering_after_first_answer(self) -> None:
+        """卡片创建晚于上游首字时，直接以 正在生成回复 开场，不挂等待提示."""
         ctrl = _setup_ctrl(linear=True)
         session = _make_session("msg_late_card", linear=True)
         session._response_phase = "answer"  # upstream already responded
@@ -1673,8 +1718,8 @@ class TestDoUnifiedFlush:
             e for e in card["body"]["elements"]
             if e.get("element_id") == _LOADING_ELEMENT_ID
         )
-        assert _row_text(spinner)["i18n_content"]["zh_cn"].endswith("模型思考中...")
-        assert session._loading_status_key == "model_thinking"
+        assert _row_text(spinner)["i18n_content"]["zh_cn"].endswith("正在生成回复...")
+        assert session._loading_status_key == "model_answering"
         assert _LOADING_HINT_ELEMENT_ID not in session.existing_elements
 
     @pytest.mark.asyncio
@@ -3052,8 +3097,9 @@ class TestReasoningToggle:
         ctrl._client.update_card.assert_awaited_once()
         card = ctrl._client.update_card.await_args.args[1]
         body = card["body"]["elements"][1]
+        assert body["tag"] == "markdown"
         assert body["element_id"] == "rsn_body"
-        assert "想一想" in body["text"]["content"]
+        assert "想一想" in body["content"]
 
     @pytest.mark.asyncio
     async def test_seal_collapses_reasoning_before_building_card(self) -> None:
@@ -3100,7 +3146,7 @@ class TestReasoningToggle:
         ctrl = _setup_ctrl(linear=True)
         old_card = {"body": {"elements": [
             {"tag": "button", "element_id": "rsn_toggle"},
-            {"tag": "div", "element_id": "rsn_body"},
+            {"tag": "markdown", "element_id": "rsn_body"},
             {"tag": "markdown", "element_id": "answer", "content": "正文"},
         ]}}
         snap = {"full": "完整思考", "card_msg_id": "msg_snap", "card_id": "im:msg_snap", "card": old_card}
@@ -3111,10 +3157,11 @@ class TestReasoningToggle:
         assert msg_id == "msg_snap"
         els = new_card["body"]["elements"]
         assert [e.get("element_id") for e in els] == ["rsn_toggle", "rsn_body", "answer"]
-        assert els[1]["text"]["content"] == "完整思考"
+        assert els[1]["tag"] == "markdown"
+        assert els[1]["content"] == "完整思考"
         # 原卡不能被原地改掉，收起时还要再用
         assert old_card["body"]["elements"][1]["element_id"] == "rsn_body"
-        assert "text" not in old_card["body"]["elements"][1]
+        assert "content" not in old_card["body"]["elements"][1]
         assert snap["card"] is new_card
 
         assert await ctrl._apply_reasoning_snapshot(snap, False) is True

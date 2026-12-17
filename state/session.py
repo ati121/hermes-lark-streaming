@@ -47,6 +47,7 @@ class CardSession:
         "_image_analysis_requests",
         "_has_native_image_input",
         "_pending_flush",
+        "_preparing_tool_name",
         "_response_phase",
         "_reasoning_splitter",
         "_seal_recovery_fallback_text",
@@ -150,6 +151,7 @@ class CardSession:
         self.error_message: str = ""
         self._first_flush_done: bool = False
         self._pending_flush: bool = False
+        self._preparing_tool_name: str | None = None
         self._response_phase: str = "waiting"
         # Automatic recall is preparation, not a model-issued tool step. Each
         # request owns its token so a late completion cannot clear a newer one.

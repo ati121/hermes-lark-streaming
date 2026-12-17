@@ -481,8 +481,17 @@ pending 行用橙色，状态行继续显示 🎨。Hermes 的 `tool.completed` 
 `result` 关键字参数里（preview 为 `None`），插件对 Magpie 工具转发这份文本用于判定；
 没有命中 pending/success 标记时仍按原来的“调用完成即成功”处理。
 
-自装的命令行工具经 `terminal` 调用时，Hermes 上报的工具名是 `terminal`，卡片会显示
-🖥️ 终端命令。想让它以自己的名字出现，在 `state/tooluse.py` 里加规则：
+收到首个流式数据包只表示模型开始处理，不代表正在推理。状态行仅在收到推理内容或
+明确的思考标记时显示「模型思考中」。生成工具参数时显示「准备调用」，执行开始后
+再根据完整参数显示具体操作。正文输出时显示「正在生成回复」。
+
+Hermes 上报 `terminal` 后，卡片优先显示实际程序或操作，无法识别时保留 🖥️ 终端命令。
+例如 `python train.py` 显示 Python · train.py，`speedtest` 显示网络测速，`ssh example.org uptime`
+显示 SSH · example.org。SSH 目标与命令详情会显示在卡片中，如需过滤请在网关转发前处理。
+要扩展识别范围，在 `state/tooluse.py` 里加规则：
+
+- `_TERMINAL_SIMPLE_SPECS`：普通程序名到中英文标签和 emoji 的映射。
+  `_terminal_semantic_spec` 处理常见包装命令、脚本和子命令，不执行命令。
 
 - `_TERMINAL_PROGRAM_SPECS`：精确匹配，`程序名或脚本名: (中文名, 英文名, emoji)`。
   目前有 `smart-search` → 🔍、`gh` → GitHub。
@@ -520,21 +529,21 @@ pending 行用橙色，状态行继续显示 🎨。Hermes 的 `tool.completed` 
 | GPT Image 脚本携带提示词和 `--image` | 🎨 GPT · 编辑图片 |
 | GPT Image 脚本 `-h` / `--help` | 📖 GPT · 查看帮助 |
 | Zimage 脚本携带提示词 | 🎨 Zimage · 生成图片 |
-| 空参数、读取/编译脚本、其他含 image 的程序 | 🖥️ 终端命令 |
+| 空参数、读取/编译脚本、其他含 image 的程序 | 按实际程序显示，不标为生图 |
 
 生图匹配尊重引号和注释，不把示例字符串、内联 Python 或 heredoc 里的脚本文本
 当成实际执行；无法确认的复杂 shell 命令保留终端名称。
 
 匹配的是每个 shell 段开头的程序名，跳过 `sudo`/`env`/变量赋值并去掉路径；程序是
 `python3`/`bash`/`node` 这类解释器时，看它后面的脚本名。只出现在参数里不算
-（`pip install imageio`、`ls …/images/` 仍是终端命令）。命中后工具行、状态行和面板
+（`pip install imageio` 是 Pip 包管理，`ls …/images/` 仍是终端命令）。命中后工具行、状态行和面板
 标题都按该程序显示，detail 里去掉程序名和脚本名只留参数。
 
 变量引用同样算数：同一行里的 `NAME=value`、`export NAME=value` 先收集成一张表，
 随后出现的 `$NAME` / `${NAME}` 按这张表解析。所以 `GH=/opt/data/.local/bin/gh; …
 $GH api repos/…`（serveom 的常见写法）和 `export GH=…` 都能命中 🐙 GitHub，
 `$PY zimage_gen.py` 也走解释器规则。表里查不到或与程序无关的引用不动
-（`$DC exec …`、`SSH_OPTS="-F …"`、未赋值的 `$NOT_SET` 仍是 🖥️ 终端命令）。
+（`DC=docker; $DC exec …` 显示 Docker · exec，未赋值的 `$NOT_SET` 仍是 🖥️ 终端命令）。
 
 程序在后面的段里才出现时，detail 从**那一段**重新开始，而不是停在行首的赋值上：
 `GH=gh; echo …; $GH api repos/x` 的 detail 是 `api repos/x`。

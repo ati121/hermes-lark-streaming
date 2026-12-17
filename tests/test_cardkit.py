@@ -1282,21 +1282,21 @@ class TestBuildUnifiedPanelTrimming:
     def test_safety_net_trims_worst_case(self):
         """Card-level safety net kicks in when total elements exceed 195.
 
-        With 20 reasoning rounds + 20 tool steps (each with max elements),
-        the total card element count can exceed 200. The card-level safety
+        With 25 reasoning rounds + 25 tool steps (each with max elements),
+        the total card element count exceeds 200. The card-level safety
         net in _enforce_card_element_limit trims panel children until
         the total is at or below 195.
         """
-        # 20 rounds + 20 steps, each with max elements (detail + result for tools)
+        # 25 rounds + 25 steps, each with max elements (detail + result for tools)
         from hermes_lark_streaming.cardkit.elements import build_unified_panel as _build_panel
-        rounds = self._make_rounds(20)
-        steps = self._make_steps(20)
+        rounds = self._make_rounds(25)
+        steps = self._make_steps(25)
         panel = _build_panel(
             reasoning_rounds=rounds,
             tool_steps=steps,
             show_reasoning=True,
-            max_reasoning_rounds=20,
-            max_tool_steps=20,
+            max_reasoning_rounds=25,
+            max_tool_steps=25,
         )
         card = {
             "schema": "2.0",
@@ -1509,6 +1509,41 @@ class TestPinnedReasoning:
         from hermes_lark_streaming.cardkit.elements import pinned_reasoning_expanded_text
         raw = "跑。\n好。\n（跑）\n好，输出。"
         assert pinned_reasoning_expanded_text(raw) == "跑。 好。 （跑） 好，输出。"
+
+    def test_expanded_snapshot_preserves_markdown_but_preview_stays_compact(self) -> None:
+        from types import SimpleNamespace
+
+        from hermes_lark_streaming.cardkit.elements import (
+            pinned_reasoning_expanded_text,
+            pinned_reasoning_full_text,
+            pinned_reasoning_preview_text,
+        )
+
+        code = "```python\nif ready:\n\n    run()\n```"
+        structured = "- 一\n  - 二\n| a | b |\n| --- | --- |\n| 1 | 2 |"
+        full = pinned_reasoning_full_text([SimpleNamespace(text=f"先想。\n再看。\n{code}")], structured)
+        assert pinned_reasoning_expanded_text(full) == f"先想。 再看。\n{code}\n{structured}"
+        preview = pinned_reasoning_preview_text(full)
+        assert "\n" not in preview and "```" not in preview and "run()" in preview
+
+    def test_reasoning_truncation_closes_actual_fence_before_notice(self) -> None:
+        from hermes_lark_streaming.cardkit.elements import (
+            _REASONING_DISPLAY_LIMIT,
+            _truncate_reasoning,
+            pinned_reasoning_expanded_text,
+        )
+        from hermes_lark_streaming.cardkit.md import _open_fence_at_end
+
+        for fence in ("```", "````", "~~~~"):
+            raw = f"前文\n{fence}python\n" + "思" * 6000 + f"\n{fence}"
+            panel = _truncate_reasoning(raw)
+            assert len(panel) <= _REASONING_DISPLAY_LIMIT
+            for result in (panel, pinned_reasoning_expanded_text(raw)):
+                assert not _open_fence_at_end(result)
+                assert result.split("... (已截断")[0].rstrip().endswith(fence)
+                assert "已截断" in result
+            live = pinned_reasoning_expanded_text(f"{fence}python\nprint(1)")
+            assert live.endswith(f"\n{fence}") and "已截断" not in live
 
     def test_expanded_text_truncates_at_limit(self) -> None:
         from hermes_lark_streaming.cardkit.elements import (

@@ -4,6 +4,30 @@ This public changelog intentionally omits deployment topology, private service
 identifiers, production log excerpts, credentials, and environment-specific
 filesystem paths.
 
+## v1.72 (2026-12-17, personal fork)
+
+### Changed — terminal labels and model activity
+
+- Show recognizable terminal commands in the Feishu status row and tool panel.
+  Examples include Python scripts, SSH targets, speed tests, Git and Docker.
+  Common shell wrappers, `uv run` and Windows executables are supported.
+  SSH targets and command details remain visible, so apply any required
+  filtering at the gateway before forwarding tool events.
+- Distinguish processing, reasoning, tool preparation, execution and reply
+  generation. A first stream chunk alone no longer triggers the thinking label.
+
+### Fixed — Card JSON 2.0 and CardKit updates
+
+- Update the loading row without resending its top-level `tag` or `element_id`
+  in `partial_element`.
+- Render reasoning as Markdown. Keep previews compact, preserve code indentation,
+  lists and tables when expanded, and close fenced code before truncation notices.
+  Expanding reasoning respects the card size budget without changing the answer.
+
+### Validation
+
+- Full default suite: **2,469 passed**. No live Feishu messages were sent.
+
 ## v1.71 (2026-12-13, personal fork)
 
 ### Fixed — duplicate quotes on Feishu status messages

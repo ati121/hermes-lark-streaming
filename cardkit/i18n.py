@@ -34,7 +34,11 @@ _T: dict[str, tuple[str, str]] = {
     "image_processing": ("Processing images...", "图像分析中…"),
     "openviking_recall": ("OpenViking · Querying memory", "OpenViking · 查询记忆"),
     "context_compressing": ("Compressing context...", "上下文压缩中..."),
+    "model_responding": ("Model is processing...", "模型处理中..."),
     "model_thinking": ("Model is thinking...", "模型思考中..."),
+    "model_answering": ("Generating reply...", "正在生成回复..."),
+    "preparing_tool": ("Preparing {}...", "准备调用 {}..."),
+    "preparing_tool_generic": ("Preparing tool...", "准备调用工具..."),
     # ── Live tool status shown beside the loading spinner ──
     "calling_tool": ("Calling {}...", "正在调用 {}"),
     # ── Clarify interactive card (three-state: pending / submitted / confirmed) ──

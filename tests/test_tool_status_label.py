@@ -632,7 +632,7 @@ class TestLabelReachedFromRealFlush:
 
         updates = self._label_updates(client)
         assert updates, "spinner label was never sent during a real flush"
-        assert "终端命令" in _row_text(updates[-1])["i18n_content"]["zh_cn"]
+        assert "HTTP 请求" in _row_text(updates[-1])["i18n_content"]["zh_cn"]
 
     def test_label_stays_after_a_fast_tool_finishes(self) -> None:
         """The 1s terminal call that blinked and vanished on Feishu."""
@@ -803,9 +803,11 @@ class TestSyncLoadingLabel:
         assert actions[0]["action"] == "partial_update_element"
         assert actions[0]["params"]["element_id"] == _LOADING_ELEMENT_ID
         partial = actions[0]["params"]["partial_element"]
-        # A partial update may not change an element's tag, so the row keeps
-        # its column_set shape on every update.
-        assert partial["tag"] == "column_set"
+        # CardKit partial_update_element forbids top-level tag (error 300312)
+        # and treats element_id as a rename.
+        assert "tag" not in partial
+        assert "element_id" not in partial
+        assert "columns" in partial
         assert "终端命令" in _row_text(partial)["i18n_content"]["zh_cn"]
         assert session._loading_label == ("Terminal", "终端命令")
 
@@ -1143,12 +1145,18 @@ class TestTerminalProgramAliases:
 
     @pytest.mark.parametrize("command", [
         "$DC exec moviepilot cat x",                     # never assigned on this line
-        "DC=/usr/local/bin/docker; $DC ps",              # docker is not a listed program
-        "SSH_OPTS='-F /docker/ubuntu/ssh/config'; ssh $SSH_OPTS host ls",
+        "MYCLI=/usr/local/bin/customtool; $MYCLI ps",    # unlisted custom tool
     ])
     def test_unlisted_variable_programs_stay_terminal(self, command: str) -> None:
         assert _tool_display_names("terminal", command) == ("Terminal", "终端命令")
         assert _tool_emoji("terminal", command) == "🖥️"
+
+    def test_variable_pinned_docker_and_ssh_are_classified(self) -> None:
+        assert _tool_display_names("terminal", "DC=/usr/local/bin/docker; $DC ps") == ("Docker · ps", "Docker · ps")
+        assert _tool_emoji("terminal", "DC=/usr/local/bin/docker; $DC ps") == "🐳"
+        cmd = "SSH_OPTS='-F /docker/ubuntu/ssh/config'; ssh $SSH_OPTS host ls"
+        assert _tool_display_names("terminal", cmd) == ("SSH · host", "SSH · host")
+        assert _tool_emoji("terminal", cmd) == "🔐"
 
     @pytest.mark.parametrize("command, family", [
         ('python3 /workspace/scripts/zimage_gen.py "Eye-level shot"', "Zimage"),
@@ -1170,33 +1178,43 @@ class TestTerminalProgramAliases:
 
     @pytest.mark.parametrize("command", [
         "ls -l /opt/x/cache/images/a.png",          # image 只在参数路径里
-        "python3 -m pip install imageio",           # 解释器后面是选项，不是脚本
-        '/opt/hermes/.venv/bin/python -c "print(1)"',
-        "docker logs octopus | grep -i images/generations",
         "cat << EOF > /tmp/x.py\nimport image\nEOF",
-        "python resize_image.py input.png",
-        "python image_info.py input.png",
-        "python test_grok_imagine.py",
-        "python run_gpt_image.py --n 2",
-        "bash make_image.sh",
-        "python gpt_image_gen.py",
-        "python zimage_gen.py",
-        "python gpt_image_gen.py --image input.png",
-        'python gpt_image_gen.py ""',
-        "python -m py_compile gpt_image_gen.py",
-        "python -c 'import gpt_image_gen'",
         "cat gpt_image_gen.py",
         'echo "python gpt_image_gen.py a cat"',
         'echo "example:\npython gpt_image_gen.py a-cat"',
-        'python -c "example = \'x; python gpt_image_gen.py cat\'"',
         "# example; python gpt_image_gen.py cat",
         "cat <<'EOF' > example.sh\npython gpt_image_gen.py cat\nEOF",
         'printf "%s" "$(python gpt_image_gen.py -h)"',
         'python gpt_image_gen.py "unfinished',
     ])
-    def test_image_inspection_and_unrecognized_scripts_stay_terminal(self, command: str) -> None:
+    def test_image_inspection_and_nonexecuting_shell_stay_terminal(self, command: str) -> None:
         assert _tool_display_names("terminal", command) == ("Terminal", "终端命令")
         assert _tool_emoji("terminal", command) == "🖥️"
+
+    @pytest.mark.parametrize("command,expected_zh,expected_emoji", [
+        ("python3 -m pip install imageio", "Pip 包管理", "📦"),
+        ('/opt/hermes/.venv/bin/python -c "print(1)"', "Python 代码", "🐍"),
+        ("docker logs octopus | grep -i images/generations", "Docker · logs", "🐳"),
+        ("python resize_image.py input.png", "Python · resize_image.py", "🐍"),
+        ("python image_info.py input.png", "Python · image_info.py", "🐍"),
+        ("python test_grok_imagine.py", "Python · test_grok_imagine.py", "🐍"),
+        ("python run_gpt_image.py --n 2", "Python · run_gpt_image.py", "🐍"),
+        ("bash make_image.sh", "脚本 · make_image.sh", "📜"),
+        ("python gpt_image_gen.py", "Python · gpt_image_gen.py", "🐍"),
+        ("python zimage_gen.py", "Python · zimage_gen.py", "🐍"),
+        ("python gpt_image_gen.py --image input.png", "Python · gpt_image_gen.py", "🐍"),
+        ('python gpt_image_gen.py ""', "Python · gpt_image_gen.py", "🐍"),
+        ("python -m py_compile gpt_image_gen.py", "Python · py_compile", "🐍"),
+        ("python -c 'import gpt_image_gen'", "Python 代码", "🐍"),
+        ('python -c "example = \'x; python gpt_image_gen.py cat\'"', "Python 代码", "🐍"),
+    ])
+    def test_non_generation_scripts_use_semantic_labels_not_image_gen(
+        self, command: str, expected_zh: str, expected_emoji: str,
+    ) -> None:
+        en, zh = _tool_display_names("terminal", command)
+        assert zh == expected_zh
+        assert _tool_emoji("terminal", command) == expected_emoji
+        assert "生成图片" not in zh and "Generate image" not in en
 
     @pytest.mark.parametrize("flag", ["-h", "--help"])
     def test_gpt_script_help_is_not_generation(self, flag: str) -> None:
@@ -1235,7 +1253,8 @@ class TestToolArgsBeatTruncatedPreview:
     _PREVIEW = "python3 /opt/data/.hermes/profiles/im..."   # Hermes 40 字预览
 
     def test_preview_alone_cannot_identify_the_script(self) -> None:
-        assert _tool_display_names("terminal", self._PREVIEW) == ("Terminal", "终端命令")
+        assert _tool_display_names("terminal", self._PREVIEW) == ("Python", "Python")
+        assert _tool_emoji("terminal", self._PREVIEW) == "🐍"
 
     def test_args_identify_the_script(self) -> None:
         args = {"command": self._CMD}
@@ -1277,6 +1296,109 @@ class TestToolArgsBeatTruncatedPreview:
         tracker = ToolUseTracker()
         tracker.record_start("terminal", "gh api x", args="not a dict")  # type: ignore[arg-type]
         assert tracker.build_display_steps()[0]["emoji"] == "🐙"
+
+
+class TestTerminalSemanticClassification:
+    """Common terminal commands (python, ssh, speedtest, git, docker…) show readable intent."""
+
+    @pytest.mark.parametrize("command,expected_en,expected_zh,expected_emoji", [
+        ("python3 /workspace/train.py --epochs 10", "Python · train.py", "Python · train.py", "🐍"),
+        ("cd /app && python3 -u scripts/eval.py", "Python · eval.py", "Python · eval.py", "🐍"),
+        ("timeout 300 python3 run.py", "Python · run.py", "Python · run.py", "🐍"),
+        ("python3 -m pytest tests/test_a.py", "Pytest", "Pytest 测试", "🧪"),
+        ("python3 -m http.server 8000", "Python · http.server", "Python · http.server", "🐍"),
+        ("./bench.py --fast", "Python · bench.py", "Python · bench.py", "🐍"),
+        ("ssh prod 'uptime'", "SSH · prod", "SSH · prod", "🔐"),
+        ("ssh -p 2222 -i ~/.ssh/id_ed25519 user@192.0.2.1 df -h", "SSH · 192.0.2.1", "SSH · 192.0.2.1", "🔐"),
+        ("ssh -p 22 -- user@build-box uptime", "SSH · build-box", "SSH · build-box", "🔐"),
+        ("ssh --", "SSH", "SSH 远程", "🔐"),
+        ("SSH.EXE -- prod", "SSH · prod", "SSH · prod", "🔐"),
+        (r"C:\Windows\System32\ping.exe example.org", "Ping", "Ping 测速", "📶"),
+        ('"C:\\Program Files\\Git\\bin\\git.exe" status', "Git · status", "Git · status", "🌿"),
+        ("curl.exe -I https://example.org", "HTTP request", "HTTP 请求", "🌐"),
+        ("node.exe index.js", "Node · index.js", "Node · index.js", "🟢"),
+        ("pwsh -File example.ps1", "PowerShell", "PowerShell", "🖥️"),
+        ("powershell.exe -NoProfile", "PowerShell", "PowerShell", "🖥️"),
+        ("bash -lc 'cd /app && python3 train.py'", "Python · train.py", "Python · train.py", "🐍"),
+        ('sh -c "speedtest --simple"', "Speed test", "网络测速", "📶"),
+        ("sudo -u runner env -u NAME nice -n 5 python test.py", "Python · test.py", "Python · test.py", "🐍"),
+        ("uv run --with requests --python 3.12 python train.py", "Python · train.py", "Python · train.py", "🐍"),
+        ("uv run --with=pytest -- pytest", "Pytest", "Pytest 测试", "🧪"),
+        ("go test ./...", "Go", "Go 工具链", "🛠️"),
+        ("cargo build", "Rust · Cargo", "Rust · Cargo", "🦀"),
+        ("make test", "Make", "Make 构建", "🛠️"),
+        ("terraform version", "Terraform", "Terraform", "🛠️"),
+        ("ansible --version", "Ansible", "Ansible", "🛠️"),
+        ("ansible-playbook site.yml", "Ansible playbook", "Ansible 剧本", "🛠️"),
+        ("scp report.pdf prod:/tmp/", "SCP", "SCP 传输", "📡"),
+        ("rsync -avz ./dist/ prod:/var/www/", "Rsync", "Rsync 同步", "🔄"),
+        ("speedtest --simple", "Speed test", "网络测速", "📶"),
+        ("speedtest-cli --json", "Speed test", "网络测速", "📶"),
+        ("iperf3 -c 10.0.0.1 -t 5", "Speed test", "网络测速", "📶"),
+        ("ping -c 4 8.8.8.8", "Ping", "Ping 测速", "📶"),
+        ("mtr -r -c 10 1.1.1.1", "Traceroute", "路由追踪", "📶"),
+        ("curl -sI https://example.com", "HTTP request", "HTTP 请求", "🌐"),
+        ("wget -q https://example.com/a.tar.gz", "Download", "下载文件", "⬇️"),
+        ("git -C /repo status -s", "Git · status", "Git · status", "🌿"),
+        ("docker compose up -d", "Docker · compose up", "Docker · compose up", "🐳"),
+        ("uv run pytest -q", "Pytest", "Pytest 测试", "🧪"),
+        ("ruff check .", "Lint · ruff", "代码检查 · ruff", "🔍"),
+        ("node server.js", "Node · server.js", "Node · server.js", "🟢"),
+        ("bash /opt/scripts/deploy.sh", "Script · deploy.sh", "脚本 · deploy.sh", "📜"),
+    ])
+    def test_semantic_command_labels(
+        self, command: str, expected_en: str, expected_zh: str, expected_emoji: str,
+    ) -> None:
+        assert _tool_display_names("terminal", command) == (expected_en, expected_zh)
+        assert _tool_emoji("terminal", command) == expected_emoji
+
+    def test_semantic_detail_uses_full_args_and_redacts_secrets(self) -> None:
+        cmd = "cd /opt/project && python3 -u /opt/project/scripts/train.py --epochs 5 --api-key secret_xyz"
+        tracker = ToolUseTracker()
+        tracker.record_start("terminal", cmd[:40], args={"command": cmd})
+        step = tracker.build_display_steps()[0]
+        assert step["title_zh"].startswith("Python · train.py")
+        assert step["emoji"] == "🐍"
+        assert "--epochs 5" in step["detail"]
+        assert "secret_xyz" not in step["detail"]
+        assert "[redacted]" in step["detail"]
+
+    @pytest.mark.parametrize("command,target", [
+        ("ssh user@192.0.2.1 uptime", "192.0.2.1"),
+        ("ssh -- [2001:db8::1] uptime", "2001:db8::1"),
+        ("ssh -i key example.org uptime", "example.org"),
+        ("sshpass -p 'dummy value' ssh user@192.0.2.1 uptime", "192.0.2.1"),
+        ("sshpass -pdummy ssh -- example.org uptime", "example.org"),
+        ("sshpass -e ssh example.org uptime", "example.org"),
+        ("bash -lc 'ssh example.org uptime'", "example.org"),
+        ("HOST=prod; ssh $HOST uptime", "prod"),
+    ])
+    def test_ssh_card_shows_target_and_remote_command(self, command: str, target: str) -> None:
+        tracker = ToolUseTracker()
+        tracker.record_start("terminal", command[:20], args={"command": command})
+        step = tracker.build_display_steps()[0]
+        assert step["title_zh"] == step["title"] == f"SSH · {target}"
+        assert "uptime" in step["detail"]
+
+    def test_ssh_detail_keeps_login_and_port(self) -> None:
+        tracker = ToolUseTracker()
+        tracker.record_start("terminal", "ssh -p 2222 user@192.0.2.1 df -h")
+        assert tracker.build_display_steps()[0]["detail"] == "-p 2222 user@192.0.2.1 df -h"
+
+    @pytest.mark.parametrize("command", [
+        "bash -lc 'echo python train.py'",
+        "bash -c 'echo ok' 'ssh prod'",
+        "sh -c 'if false; then ssh prod; fi'",
+        "bash -lc 'echo $(speedtest)'",
+        "bash -c 'python train.py",
+        'echo "ssh prod && speedtest"',
+        "# python3 train.py",
+        "if false; then ssh prod; fi",
+        "cat <<'EOF'\nssh prod\nspeedtest\nEOF",
+    ])
+    def test_nonexecuting_or_quoted_commands_stay_terminal(self, command: str) -> None:
+        assert _tool_display_names("terminal", command) == ("Terminal", "终端命令")
+        assert _tool_emoji("terminal", command) == "🖥️"
 
 
 class TestOpenVikingKnowledgeBase:

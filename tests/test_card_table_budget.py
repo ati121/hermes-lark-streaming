@@ -406,6 +406,24 @@ async def test_reasoning_toggle_uses_remaining_space_without_changing_answer(pip
     updated = ctrl._client.update_card.await_args.args[1]
     assert card_fits(updated)
     assert updated["body"]["elements"][-1:] == content
-    reasoning = updated["body"]["elements"][1]["text"]["content"]
+    reasoning = updated["body"]["elements"][1]["content"]
     assert reasoning.startswith("麤") and reasoning.endswith("…")
     assert len(reasoning) < 5_000
+
+
+@pytest.mark.asyncio
+async def test_reasoning_toggle_closes_code_inside_remaining_byte_budget(pipeline):
+    from hermes_lark_streaming.cardkit.md import _open_fence_at_end
+
+    ctrl, _ = pipeline
+    answer = {"tag": "markdown", "content": "龘" * 7200}
+    card = build_interactive_card_v2(elements=[answer], summary="Answer", text_sizes={})
+    full = "````text\n" + '麤"' * 2000 + "\n````"
+    snapshot = {"full": full, "card": card, "card_msg_id": "code-card"}
+    assert await ctrl._apply_reasoning_snapshot(snapshot, True)
+    updated = ctrl._client.update_card.await_args.args[1]
+    assert card_fits(updated) and updated["body"]["elements"][-1] == answer
+    reasoning = updated["body"]["elements"][1]["content"]
+    assert reasoning.startswith("````text\n麤") and reasoning.rstrip().endswith("…")
+    assert not _open_fence_at_end(reasoning) and "\n````\n" in reasoning
+    assert snapshot["full"] == full

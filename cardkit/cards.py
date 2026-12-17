@@ -172,7 +172,7 @@ def paginate_card(card: dict[str, Any]) -> list[dict[str, Any]]:
 
     def fits(candidate, *, first=False):
         if first and reserve_reasoning:
-            # A reasoning button adds a div and its text when opened.
+            # A reasoning button adds a markdown block and its text when opened.
             return card_fits(candidate, byte_limit=CARD_BUDGET_BYTES - 600, element_limit=CARD_ELEMENT_LIMIT - 2)
         return card_fits(candidate)
 

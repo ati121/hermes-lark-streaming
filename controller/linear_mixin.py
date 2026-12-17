@@ -50,7 +50,7 @@ from ..feishu import (
 from ..feishu.client import CardKitAmbiguousWrite
 from ..state.linear import UnifiedLinearState
 from ..state.phase import TerminalReason
-from ..state.text import split_reasoning_text
+from ..state.text import _REASONING_OPEN_RE, REASONING_PREFIX, split_reasoning_text
 from .mixin import (
     ABORTED,
     COMPLETED,
@@ -305,10 +305,13 @@ _INTERACTIVE_INTERVAL_SEC = 2.0
 _INTERACTIVE_COOLDOWN_SEC = 12.0
 _INTERACTIVE_RECOVERY_DELAYS = (20.0, 30.0, 60.0)
 
-# Spinner-row emoji for the no-tool state. Tools bring their own (see
-# ``_tool_emoji``); this keeps the row's shape when the turn switches between
-# thinking and a tool, so the text doesn't jump sideways.
+# Spinner-row emoji for non-tool phases. Tools bring their own (see
+# ``_tool_emoji``); keeping an emoji in every active phase prevents the text
+# from jumping sideways when the turn switches between model and tool states.
+_RESPONDING_EMOJI = "⏳"
 _THINKING_EMOJI = "💭"
+_ANSWERING_EMOJI = "✍️"
+_PREPARING_TOOL_EMOJI = "🔧"
 _COMPRESSION_EMOJI = "🗜️"
 
 def _only_preparation_records(session: CardSession) -> bool:
@@ -1055,7 +1058,9 @@ class UnifiedControllerMixin:
         # even when that token produced nothing visible yet (show_reasoning off).
         _spinner_owns_status = (
             session._loading_label_supported
-            and session._response_phase in ("thinking", "answer", "tool")
+            and session._response_phase in (
+                "responding", "thinking", "tool_preparing", "answer", "tool",
+            )
         )
         if (
             (has_visible_model_content or _spinner_owns_status)
@@ -1146,7 +1151,9 @@ class UnifiedControllerMixin:
         that carries a side tool next to ``image_generate`` must not hide
         🎨 GPT · 生成图片 while the image is still rendering.
         """
-        if session._response_phase in ("compression", "thinking", "answer"):
+        if session._response_phase in (
+            "compression", "responding", "thinking", "tool_preparing", "answer",
+        ):
             return None
         return session.tool_use.status_tool_names
 
@@ -1167,18 +1174,12 @@ class UnifiedControllerMixin:
     ) -> tuple[tuple[str, str] | None, str | None, str | None, str | None]:
         """Spinner-row content as ``(tool_label, status_key, emoji, brand)``.
 
-        The spinner row lives for the whole stream, so it — not the loading
-        hint — is what can actually show 模型思考中 to a user: the hint is
-        deleted in the same flush that renders the first visible content.
-
-        A running tool's name still wins; 模型思考中 fills the row whenever the
-        upstream has spoken but no tool is holding it. Both states carry an
-        emoji so the text doesn't shift sideways when one replaces the other.
-
-        ``brand`` is the artwork name for tools whose emoji is a stand-in (see
-        ``_tool_brand``). It has to travel with the emoji: passing only the
-        emoji left the spinner showing 🐙 for a `gh` call while the tool row
-        below it already carried the GitHub mark.
+        Reports the real live phase:
+        - ``tool`` → running/sticky tool title + emoji/brand
+        - ``tool_preparing`` → preparing the named tool (from ``tool_gen_callback``)
+        - ``thinking`` → real model reasoning (native reasoning / ``<think>``)
+        - ``answer`` → generating visible reply text
+        - ``responding`` → upstream responded, no reasoning or answer text yet
         """
         if session._response_phase == "compression":
             if _LOADING_HINT_ELEMENT_ID in session.existing_elements:
@@ -1196,7 +1197,26 @@ class UnifiedControllerMixin:
         if session._response_phase == "waiting":
             # the hint element still says 等待上游模型响应
             return None, None, None, None
-        return None, "model_thinking", _THINKING_EMOJI, None
+        if session._response_phase == "tool_preparing":
+            preparing = getattr(session, "_preparing_tool_name", None)
+            if isinstance(preparing, str) and preparing:
+                from ..cardkit.i18n import _T
+                from ..state.tooluse import _tool_display_names, _tool_emoji
+
+                en_name, zh_name = _tool_display_names(preparing)
+                en_tpl, zh_tpl = _T["preparing_tool"]
+                return (
+                    (en_tpl.format(en_name), zh_tpl.format(zh_name)),
+                    None,
+                    _tool_emoji(preparing),
+                    None,
+                )
+            return None, "preparing_tool_generic", _PREPARING_TOOL_EMOJI, None
+        if session._response_phase == "thinking":
+            return None, "model_thinking", _THINKING_EMOJI, None
+        if session._response_phase == "answer":
+            return None, "model_answering", _ANSWERING_EMOJI, None
+        return None, "model_responding", _RESPONDING_EMOJI, None
 
     def _active_tool_for_header(self, session: CardSession) -> tuple[str, str] | None:
         """Active tool for the panel title — only when the spinner label can't carry it."""
@@ -1216,7 +1236,11 @@ class UnifiedControllerMixin:
         elif session._loading_label_supported:
             return  # spinner row owns model/tool status
         else:
-            status_key = "model_thinking"
+            status_key = {
+                "thinking": "model_thinking",
+                "answer": "model_answering",
+                "tool_preparing": "preparing_tool_generic",
+            }.get(session._response_phase, "model_responding")
         if status_key == session._loading_hint_state:
             return
         hint = _loading_hint_element(status_key)
@@ -1271,17 +1295,21 @@ class UnifiedControllerMixin:
                 and brand == session._loading_brand):
             return
 
+        row = _loading_element(
+            label, status_key=status_key, emoji=emoji, brand=brand,
+            text_sizes=session.text_sizes,
+        )
         actions = [{
             "action": "partial_update_element",
             "params": {
                 "element_id": _LOADING_ELEMENT_ID,
                 # The row is a fixed two-column column_set. Columns (and the
-                # cell inside them) carry no element_id of their own, so the
-                # whole row is resent; tag stays column_set on every update.
-                "partial_element": _loading_element(
-                    label, status_key=status_key, emoji=emoji, brand=brand,
-                    text_sizes=session.text_sizes,
-                ),
+                # cell inside them) carry no element_id of their own, so its
+                # mutable fields are resent without top-level tag/element_id
+                # (CardKit partial_update_element forbids tag — error 300312).
+                "partial_element": {
+                    k: v for k, v in row.items() if k not in ("tag", "element_id")
+                },
             },
         }]
         session.sequence += 1
@@ -1319,25 +1347,27 @@ class UnifiedControllerMixin:
         split = split_reasoning_text(text)
         reasoning = split.get("reasoning_text")
         answer = split.get("answer_text")
+        has_reasoning_marker = bool(
+            text and (_REASONING_OPEN_RE.search(text) or text.lstrip().startswith(REASONING_PREFIX))
+        )
 
         phase_changed = False
-        if reasoning:
+        if reasoning or has_reasoning_marker:
             phase_changed = session._response_phase != "thinking"
             session._compression_previous_phase = None
+            session._preparing_tool_name = None
             session._response_phase = "thinking"
         elif answer:
             # Same first-token rule as on_answer: interim text counts as the
             # upstream's first response even without reasoning markers.
             session._compression_previous_phase = None
+            session._preparing_tool_name = None
             session._response_phase = "answer"
         elif text:
-            # Some providers emit a standalone reasoning marker first (for
-            # example ``<think>``). There is no visible content to add yet,
-            # but the upstream has already spoken and the waiting hint must
-            # yield to the thinking state.
-            phase_changed = session._response_phase != "thinking"
+            phase_changed = session._response_phase != "responding"
             session._compression_previous_phase = None
-            session._response_phase = "thinking"
+            session._preparing_tool_name = None
+            session._response_phase = "responding"
 
         state = session.unified_state
         if state is None:

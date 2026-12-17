@@ -8,9 +8,16 @@ import unicodedata
 from collections.abc import Mapping
 from typing import Any
 
-from .budget import card_fits, count_elements, text_prefix
+from .budget import card_fits, count_elements, json_size, text_prefix
 from .i18n import _T, _i18n, _t
-from .md import MAX_MARKDOWN_COMPONENT_TABLES, _downgrade_tables, _longest_backtick_run
+from .md import (
+    _RE_LIST_MARKER,
+    MAX_MARKDOWN_COMPONENT_TABLES,
+    _code_block_ranges,
+    _downgrade_tables,
+    _longest_backtick_run,
+    _open_fence_at_end,
+)
 
 __all__ = [
     'STREAMING_ELEMENT_ID',
@@ -517,7 +524,8 @@ def _loading_hint_element(status_key: str = "loading_context") -> dict:
     """上下文状态占位元素 — 首卡创建后插入，首字即显时删除."""
     if status_key not in (
         "loading_context", "openviking_recall", "image_analyzing", "image_processing",
-        "context_compressing", "model_thinking",
+        "context_compressing", "model_responding", "model_thinking", "model_answering",
+        "preparing_tool_generic",
     ):
         status_key = "loading_context"
     from ..feishu.branding import openviking_icon
@@ -612,12 +620,29 @@ def build_panel_header(*, reasoning_rounds: list, current_reasoning_text: str = 
 
 _REASONING_DISPLAY_LIMIT = 2000  # 单条推理文本最大显示字数
 
+def _reasoning_prefix(text: str, limit: int, *, by_bytes: bool = False, suffix: str = "\n…") -> str:
+    """Fit a reasoning fragment, keeping the truncation notice outside any fence."""
+    measure = json_size if by_bytes else len
+    prefix = text_prefix(text, byte_limit=limit) if by_bytes else text[:limit]
+    # Recheck the opener after shortening: the cut may have moved before it.
+    while prefix:
+        opener = _open_fence_at_end(prefix)
+        close = ""
+        if opener:
+            run = opener[:len(opener) - len(opener.lstrip(opener[0]))]
+            close = f"\n{run}"
+        result = prefix + close + (suffix if prefix != text else "")
+        excess = measure(result) - limit
+        if excess <= 0:
+            return result
+        prefix = prefix[:max(0, len(prefix) - excess)]
+    return suffix if text else ""
+
+
 def _truncate_reasoning(text: str) -> str:
     """截断过长推理文本至 _REASONING_DISPLAY_LIMIT."""
-    if len(text) <= _REASONING_DISPLAY_LIMIT:
-        return text
-    suffix = "\n\n... (已截断，共 {} 字)".format(len(text))
-    return text[:_REASONING_DISPLAY_LIMIT - len(suffix)] + suffix
+    suffix = f"\n\n... (已截断，共 {len(text)} 字)"
+    return _reasoning_prefix(text, _REASONING_DISPLAY_LIMIT, suffix=suffix)
 
 # ── 思考过程固定面板顶部（老大 2026-09-20 定制）─────────────────────────
 # 只有一个按钮：🫧 思考过程（标题做进按钮里）
@@ -634,13 +659,32 @@ REASONING_EXPANDED_LIMIT = 5000
 _REASONING_REGION_IDS = ("rsn_row", "rsn_title", "rsn_toggle", "rsn_more", "rsn_body")
 
 
-def _collapse_blank_lines(text: str) -> str:
-    """压掉空行（老大 2026-09-20：思考不要空行，太占位置）。"""
-    if "\n" not in text:
-        return text.strip()
-    text = re.sub(r"[ \t]*\r?\n[ \t]*(?:\r?\n[ \t]*)+", "\n", text)
-    lines = [line.strip() for line in text.splitlines()]
-    return "\n".join(line for line in lines if line)
+def _compact_reasoning(text: str) -> str:
+    """Fold short prose lines, not Markdown structure or literal code."""
+    blocks: list[str] = []
+    prose: list[str] = []
+
+    def flush() -> None:
+        if prose:
+            blocks.append(" ".join(prose))
+            prose.clear()
+
+    cursor = 0
+    for start, end in [*_code_block_ranges(text), (len(text), len(text))]:
+        for line in text[cursor:start].splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if _RE_LIST_MARKER.match(line) or stripped.startswith(("#", ">")) or "|" in line:
+                flush()
+                blocks.append(line.rstrip())
+            else:
+                prose.append(stripped)
+        flush()
+        if start < end:
+            blocks.append(text[start:end])
+        cursor = end
+    return "\n".join(blocks)
 
 
 def _flatten_reasoning_lines(text: str) -> str:
@@ -654,10 +698,11 @@ def _flatten_reasoning_lines(text: str) -> str:
 
 
 def pinned_reasoning_full_text(reasoning_rounds: list, current_reasoning_text: str = "") -> str:
-    parts = [getattr(r, "text", "").strip() for r in reasoning_rounds if getattr(r, "text", "").strip()]
+    # Keep the snapshot lossless: folding the preview must not strip code indentation.
+    parts = [r.text for r in reasoning_rounds if getattr(r, "text", "").strip()]
     if current_reasoning_text and current_reasoning_text.strip():
-        parts.append(current_reasoning_text.strip())
-    return _collapse_blank_lines("\n".join(parts))
+        parts.append(current_reasoning_text)
+    return "\n".join(parts)
 
 
 def _char_cells(ch: str) -> int:
@@ -702,7 +747,8 @@ def pinned_reasoning_preview_text(full: str, cells: int = REASONING_PREVIEW_CELL
     先折平模型自己的硬换行（老大 2026-09-22）——碎行模型按宽度取尾巴会
     变成十几行；折平后同样 200 格，稳定占满 2 行。
     """
-    text = _flatten_reasoning_lines(full or "")
+    # A one-line tail cannot carry a balanced multiline code fence.
+    text = _flatten_reasoning_lines(re.sub(r"`{3,}|~{3,}", " ", full or ""))
     if not text:
         return ""
     if _display_cells(text, cap=cells) <= cells:
@@ -719,12 +765,12 @@ def pinned_reasoning_preview_text(full: str, cells: int = REASONING_PREVIEW_CELL
 
 
 def pinned_reasoning_expanded_text(full: str) -> str:
-    """点按钮后显示：全部思考过程（同样折平碎行），超过上限截断并标注。"""
-    text = _flatten_reasoning_lines(full or "")
-    if len(text) <= REASONING_EXPANDED_LIMIT:
-        return text
-    head = text[:REASONING_EXPANDED_LIMIT]
-    return head + f"\n\n... (已截断，共 {len(text)} 字)"
+    """展开时仅折平普通碎行，保留代码块、列表和表格。"""
+    text = _compact_reasoning(full or "")
+    suffix = f"\n\n... (已截断，共 {len(text)} 字)"
+    if len(text) > REASONING_EXPANDED_LIMIT:
+        return _reasoning_prefix(text, REASONING_EXPANDED_LIMIT, suffix="") + suffix
+    return _reasoning_prefix(text, REASONING_EXPANDED_LIMIT, suffix=suffix)
 
 
 def pinned_reasoning_title_element(expanded: bool) -> dict:
@@ -744,10 +790,11 @@ def pinned_reasoning_title_element(expanded: bool) -> dict:
 
 def _pinned_reasoning_body_element(content: str, size: str) -> dict:
     return {
-        "tag": "div",
+        "tag": "markdown",
         "element_id": "rsn_body",
         "margin": "0px",
-        "text": {"tag": "lark_md", "content": content, "text_size": size},
+        "content": content,
+        "text_size": size,
     }
 
 
@@ -783,17 +830,16 @@ def build_pinned_reasoning_elements_from_text(
     """思考块（老大 2026-09-20 定的行为）：
     - 生成中：按钮 + 最新 2 行思考（自动刷新）
     - 正文输出完：只留按钮（自动隐藏）
-    - 点按钮：显示全部思考过程（1 万字截断），再点收回
+    - 点按钮：展开到 REASONING_EXPANDED_LIMIT，再点收回
     """
-    full = (full or "").strip()
-    if not full:
+    if not full or not full.strip():
         return []
     size = _role_text_size(text_sizes, "reasoning", default="notation")
     out = [pinned_reasoning_title_element(bool(expanded))]
     if expanded:
         out.append(_pinned_reasoning_body_element(pinned_reasoning_expanded_text(full), size))
-    elif preview:
-        out.append(_pinned_reasoning_body_element(pinned_reasoning_preview_text(full), size))
+    elif preview and (tail := pinned_reasoning_preview_text(full)):
+        out.append(_pinned_reasoning_body_element(tail, size))
     return out
 
 
@@ -1017,17 +1063,14 @@ def _build_tool_step_title(
     }
 
 def _reasoning_body_element(text: str, text_sizes: Mapping[str, Any] | None = None) -> dict:
-    """Indented reasoning body line under a round title."""
+    """Indented reasoning body under a round title (markdown supports fenced code/lists)."""
     return {
-        "tag": "div",
+        "tag": "markdown",
         "margin": "0px 0px 0px 22px",
-        "text": {
-            "tag": "lark_md",
-            "content": _truncate_reasoning(text),
-            "text_size": _role_text_size(
-                text_sizes, "reasoning", default="notation",
-            ),
-        },
+        "content": _truncate_reasoning(text),
+        "text_size": _role_text_size(
+            text_sizes, "reasoning", default="notation",
+        ),
     }
 
 def _build_reasoning_round_title(

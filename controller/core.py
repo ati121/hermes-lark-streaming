@@ -905,7 +905,9 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
                 return
 
             previous_phase = session._compression_previous_phase or "waiting"
-            if previous_phase not in ("waiting", "thinking", "answer", "tool"):
+            if previous_phase not in (
+                "waiting", "responding", "thinking", "tool_preparing", "answer", "tool",
+            ):
                 previous_phase = "waiting"
             session._compression_previous_phase = None
             session._response_phase = previous_phase
@@ -920,10 +922,9 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
     def on_model_activity(self, *, message_id: str, source: str = "stream") -> None:
         """Mark upstream activity that has no user-visible text yet.
 
-        Tool-call argument generation is a real first response byte, but
-        Hermes exposes it through ``tool_gen_callback`` rather than the text
-        or reasoning callbacks.  Move the card out of the waiting state
-        without inventing answer/reasoning content.
+        Distinguishes generic upstream activity (``responding``) from tool-call
+        argument generation (``tool_preparing``) instead of mislabeling either
+        as real chain-of-thought reasoning.
         """
         if not self.enabled:
             return
@@ -937,11 +938,33 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
 
             previous_phase = session._response_phase
 
+            if source.startswith("tool.generating:"):
+                if previous_phase not in (
+                    "waiting", "responding", "thinking", "tool", "compression", "tool_preparing",
+                ):
+                    return
+                raw_tool = source.split(":", 1)[1].strip()
+                tool_name = raw_tool if raw_tool and raw_tool.lower() != "unknown" else None
+                if previous_phase == "tool_preparing" and session._preparing_tool_name == tool_name:
+                    return
+                session._compression_previous_phase = None
+                session._preparing_tool_name = tool_name
+                session._response_phase = "tool_preparing"
+                if previous_phase in ("waiting", "compression"):
+                    _logger.info(
+                        "HLS: first upstream activity msg=%s source=%s",
+                        (message_id or "?")[:12],
+                        source,
+                    )
+                self._schedule_linear_flush(session, force=True)
+                return
+
             if previous_phase not in ("waiting", "tool", "compression"):
                 return
 
             session._compression_previous_phase = None
-            session._response_phase = "thinking"
+            session._preparing_tool_name = None
+            session._response_phase = "responding"
             if previous_phase in ("waiting", "compression"):
                 _logger.info(
                     "HLS: first upstream activity msg=%s source=%s",
@@ -967,6 +990,7 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
             # Hermes is still waiting for the upstream model.
             phase_changed = session._response_phase != "thinking"
             session._compression_previous_phase = None
+            session._preparing_tool_name = None
             session._response_phase = "thinking"
 
             if self._cfg.show_reasoning:
@@ -1041,9 +1065,9 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
             card_fits,
             count_elements,
             json_size,
-            text_prefix,
         )
         from ..cardkit.elements import (
+            _reasoning_prefix,
             build_pinned_reasoning_elements_from_text,
             strip_reasoning_region,
         )
@@ -1077,12 +1101,12 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
             if not assemble():
                 if len(new_els) < 2 or count_elements(new_card) > CARD_ELEMENT_LIMIT:
                     return False
-                reasoning_text = new_els[-1]["text"]
-                raw = reasoning_text["content"]
+                reasoning_el = new_els[-1]
+                raw = reasoning_el["content"]
                 available = json_size(raw) - (json_size(new_card) - CARD_BUDGET_BYTES) - 32
                 if available < 8:
                     return False
-                reasoning_text["content"] = text_prefix(raw, byte_limit=available).rstrip() + "…"
+                reasoning_el["content"] = _reasoning_prefix(raw, available, by_bytes=True)
                 if not assemble():
                     return False
             await self._client.update_card(msg_id, new_card)
@@ -1098,7 +1122,7 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
             return False
         from ..cardkit.elements import build_pinned_reasoning_refresh
         els = build_pinned_reasoning_refresh(
-            text_prefix(full, byte_limit=5_000), expanded=bool(expanded), text_sizes=snap.get("text_sizes"),
+            _reasoning_prefix(full, 5_000, by_bytes=True), expanded=bool(expanded), text_sizes=snap.get("text_sizes"),
         )
         actions = [
             {"action": "partial_update_element",
@@ -1214,6 +1238,7 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
             is_new_tool = status in ("running", "started", "tool.started")
             if is_new_tool:
                 session._compression_previous_phase = None
+                session._preparing_tool_name = None
                 session._response_phase = "tool"
                 session.tool_use.record_start(tool_name, detail, args=tool_args)
             else:
@@ -1270,19 +1295,27 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
             if _thinking_text and self._cfg.show_reasoning and session.unified_state is not None:
                 session.unified_state.on_reasoning_delta(_thinking_text)
             if text:
-                # A stream callback can carry a reasoning marker (for example
-                # ``<think>``) before it carries any visible answer text. It is
-                # still upstream activity, so the card must leave the waiting
-                # state immediately instead of waiting for a renderable delta.
+                # Only real reasoning deltas or an open <think> block enter
+                # ``thinking``; visible answer chunks enter ``answer``, and
+                # invisible non-thinking chunks (e.g. leading newline or
+                # closing ``</think>``) move to ``responding`` unless already
+                # streaming an answer.
+                in_real_thinking = bool(_thinking_text) or splitter._in_think
                 if answer_text.strip():
-                    # The spinner row carries 模型思考中 for visible answer deltas
-                    # too; ``answer`` is retained here for tool-phase bookkeeping.
                     session._compression_previous_phase = None
+                    session._preparing_tool_name = None
                     session._response_phase = "answer"
                 else:
-                    phase_changed = session._response_phase != "thinking"
+                    if in_real_thinking:
+                        next_phase = "thinking"
+                    elif session._response_phase == "answer":
+                        next_phase = "answer"
+                    else:
+                        next_phase = "responding"
+                    phase_changed = session._response_phase != next_phase
                     session._compression_previous_phase = None
-                    session._response_phase = "thinking"
+                    session._preparing_tool_name = None
+                    session._response_phase = next_phase
 
                 if not answer_text.strip():
                     # Whitespace-only chunks carry Markdown paragraph/table boundaries.
@@ -1291,8 +1324,6 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
                     self._schedule_linear_flush(session, force=phase_changed)
                     return
 
-                # The spinner row picks up 模型思考中 from this phase on the flush
-                # scheduled below, and keeps showing it for the rest of the stream.
                 if session.unified_state is None:
                     _logger.warning("HLS: on_answer but unified_state is None, skipping msg=%s", (message_id or "?")[:12])
                     return

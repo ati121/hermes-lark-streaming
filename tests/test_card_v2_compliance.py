@@ -200,7 +200,11 @@ class TestStreamingTimeoutHandling:
 
 class TestCardJsonV2Structure:
     def test_all_card_builders_pass_v2_audit(self, monkeypatch) -> None:
-        rounds = [SimpleNamespace(index=1, elapsed_ms=900, text="reasoning step")]
+        rounds = [SimpleNamespace(
+            index=1,
+            elapsed_ms=900,
+            text="reasoning step\n```python\nprint(1)\n```",
+        )]
         steps = [
             {
                 "name": "terminal",
@@ -234,7 +238,9 @@ class TestCardJsonV2Structure:
             "streaming_v2": build_streaming_card_v2(include_unified_panel=True, include_answer_element=True),
             "interactive_v2": build_interactive_card_v2(
                 elements=[
-                    *build_pinned_reasoning_elements_from_text("thought", expanded=True),
+                    *build_pinned_reasoning_elements_from_text(
+                        "thought\n```bash\necho ok\n```", expanded=True,
+                    ),
                     panel,
                     *build_answer_elements("hello\n\n|a|b|\n|---|---|\n|1|2|\n\nafter"),
                     *_build_footer_elements({"duration": 1.2, "model": "deepseek-v4"}),
@@ -274,6 +280,55 @@ class TestCardJsonV2Structure:
         assert el["margin"] == "0px 0px 0px 22px"
         assert el["text_size"] == "hls_tool"
         assert "```json" in el["content"]
+
+    def test_reasoning_body_elements_use_markdown_component(self) -> None:
+        from hermes_lark_streaming.cardkit.elements import _reasoning_body_element
+
+        pinned = build_pinned_reasoning_elements_from_text(
+            "check:\n```python\nx = 1\n```",
+            expanded=True,
+            text_sizes={"reasoning": {"default": "notation", "pc": "notation", "mobile": "small"}},
+        )
+        assert pinned[1]["tag"] == "markdown"
+        assert pinned[1]["element_id"] == "rsn_body"
+        assert pinned[1]["text_size"] == "hls_reasoning"
+        assert "```python" in pinned[1]["content"]
+
+        panel_body = _reasoning_body_element(
+            "step\n```sh\nls\n```",
+            text_sizes={"reasoning": {"default": "notation", "pc": "notation", "mobile": "small"}},
+        )
+        assert panel_body["tag"] == "markdown"
+        assert panel_body["margin"] == "0px 0px 0px 22px"
+        assert panel_body["text_size"] == "hls_reasoning"
+        assert "```sh" in panel_body["content"]
+
+    @pytest.mark.asyncio
+    async def test_sync_loading_label_partial_update_omits_tag_and_element_id(self) -> None:
+        from hermes_lark_streaming.cardkit.elements import _LOADING_ELEMENT_ID
+        from hermes_lark_streaming.controller.core import StreamCardController
+        from hermes_lark_streaming.state.session import CardSession
+
+        ctrl = StreamCardController()
+        ctrl._client = SimpleNamespace(cardkit_batch_update=AsyncMock())
+        session = CardSession(
+            chat_id="oc_test",
+            message_id="om_test",
+            loop=asyncio.get_running_loop(),
+        )
+        session.card_id = "card_test"
+        session.existing_elements = {_LOADING_ELEMENT_ID}
+        session._response_phase = "thinking"
+
+        await ctrl._sync_loading_label(session)
+
+        ctrl._client.cardkit_batch_update.assert_awaited_once()
+        actions = ctrl._client.cardkit_batch_update.await_args.args[1]
+        assert actions[0]["action"] == "partial_update_element"
+        partial = actions[0]["params"]["partial_element"]
+        assert "tag" not in partial
+        assert "element_id" not in partial
+        assert "columns" in partial
 
 
 class TestCardKitSequenceValidation:
