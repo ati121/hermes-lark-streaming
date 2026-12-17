@@ -1633,9 +1633,6 @@ def _tool_display_names(name: str | None, detail: str | None = None, args: dict[
     aliased = _terminal_program_spec(name, detail, args)
     if aliased is not None:
         _zh, _en, _emoji = aliased[1]
-        if merged := _merged_preview(detail):
-            count = merged[1]
-            return f"{_en} · {count} more command{'s' if count != '1' else ''}", f"{_zh} · 另有 {count} 条命令"
         return _en, _zh
     knowledge = _viking_knowledge_spec(name, detail, args)
     if knowledge is not None:
@@ -1751,7 +1748,7 @@ def _step_detail(step: ToolStep, sanitizer: str | None) -> tuple[str, str]:
     elif sanitizer == "command":
         command = _terminal_command_text(step.name, step.detail, args)
         alias = _terminal_program_spec(step.name, step.detail, args)
-        if alias and command == step.detail and (merged := _merged_preview(step.detail)):
+        if command == step.detail and (merged := _merged_preview(step.detail)):
             command = command[:merged.start()]
         api_detail = args.get("_hls_image_detail")
         prepared = _literal_cat_heredoc_tail(command) if alias else None

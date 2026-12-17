@@ -1506,7 +1506,7 @@ class TestDoUnifiedFlush:
         assert "tag" not in element
         assert "element_id" not in element
         partial = _row_text(element)
-        assert partial["i18n_content"]["zh_cn"] == "  💭 模型思考中..."
+        assert partial["i18n_content"]["zh_cn"] == "💭 模型思考中..."
         assert session._loading_status_key == "model_thinking"
 
     @pytest.mark.asyncio

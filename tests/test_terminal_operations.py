@@ -41,12 +41,13 @@ def test_inline_script_history_uses_full_arguments_and_explicit_image_metadata()
 def test_merged_preview_labels_first_command_only(args):
     tracker = ToolUseTracker()
     tracker.record_start("terminal", "ls -la + 6 commands", args=args)
-    names = ("Browse directory · 6 more commands", "浏览目录 · 另有 6 条命令")
+    names = ("Browse directory", "浏览目录")
     assert tracker.status_tool_names == names
     assert tracker.status_tool_emoji == "📂"
     tracker.record_end("terminal", output="ok")
     step = tracker.build_display_steps()[0]
     assert step["title_zh"].startswith(names[1])
+    assert "另有" not in step["title_zh"] and "more command" not in step["title"]
     assert step["detail"].startswith("ls -la") and "+ 6 commands" not in step["detail"]
     if args and "\n" in args["command"]:
         assert step["full_detail"] == args["command"]
@@ -62,10 +63,10 @@ def test_directory_detail_keeps_the_basename_and_full_path():
 
 def test_merged_metadata_is_not_part_of_the_brand_or_cached_command():
     assert _tool_brand("terminal", "gh pr list + 1 command") == "github"
-    assert _tool_display_names("terminal", "gh pr list + 1 command")[0] == "GitHub · 1 more command"
+    assert _tool_display_names("terminal", "gh pr list + 1 command") == ("GitHub", "GitHub")
     assert _tool_display_names("terminal", "gh pr list") == ("GitHub", "GitHub")
     args = {"command": "ls -la /opt/docker && pwd"}
-    assert _tool_display_names("terminal", "ls -la /opt/do... + 1 command", args)[1] == "浏览目录 · docker · 另有 1 条命令"
+    assert _tool_display_names("terminal", "ls -la /opt/do... + 1 command", args)[1] == "浏览目录 · docker"
     assert _tool_display_names("terminal", "ls -la | head -5")[1] == "浏览目录"
     assert _tool_display_names("terminal", "ls # + 6 commands")[1] == "浏览目录"
 

@@ -491,7 +491,7 @@ Hermes 上报 `terminal` 后，卡片优先显示实际程序或操作，无法�
 
 `python3 - <<'EOF'` 等标准输入脚本显示「Python · 内联脚本」，`for`、`while`、`until`
 显示「循环执行」。按外层调用判断，不把脚本正文里的命令当成独立调用。已有明确生图标记时仍优先显示生图。
-`ls -la + 6 commands` 显示「浏览目录 · 另有 6 条命令」；数量取自 Hermes 的预览，不按管道或分号推算。
+`ls -la AI + 2 commands` 只显示「浏览目录 · AI」。忽略 Hermes 预览附带的命令计数，完整命令仍可在详情中查看。
 
 文件操作会尽量带上目标名：`cat /app/config.yaml` → 读取文件 · config.yaml，
 `rm cache.json` → 删除文件 · cache.json，`rm -rf build/` → 删除目录 · build，
@@ -529,7 +529,7 @@ Hermes 上报 `terminal` 后，卡片优先显示实际程序或操作，无法�
   形状不能随品牌有无而变——`partial_update_element` 禁止改 `tag`，一旦在
   `div` 与 `column_set` 间切换，`gh` 一开始就会被拒。`_LOADING_ELEMENT_ID`
   始终挂在外层 `column_set` 上，封卡的删除路径与标签更新都按同一个 id 寻址。
-  状态行带 `_STATUS_ROW_INSET`（8px 左缩进），与面板 8px 内边距对齐。
+  状态行带 `_STATUS_ROW_INSET`（8px 左缩进），与面板 8px 内边距对齐。两列垂直居中，列间距 4px，不叠加文字缩进或额外左边距。
 - `_IMAGE_SCRIPTS`：只识别已知生图入口 `gpt_image_gen.py` / `zimage_gen.py`，
   并由 `_image_script_action` 按参数确定动作。GPT 脚本可覆盖模型，标签使用家族名，
   不把默认模型版本写死在界面上。

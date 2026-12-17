@@ -43,8 +43,8 @@ def test_live_card_combines_answer_panel_and_unbounded_tool_name(unit):
 
 def test_short_tool_display_names_keep_their_content():
     text = _loading_status_text(("Read files", "读取文件"))
-    assert text["content"] == "  Read files"
-    assert text["i18n_content"]["zh_cn"] == "  读取文件"
+    assert text["content"] == "Read files"
+    assert text["i18n_content"]["zh_cn"] == "读取文件"
     header = build_panel_header(
         reasoning_rounds=[], tool_steps=[], active_tool=("Read files", "读取文件"),
     )

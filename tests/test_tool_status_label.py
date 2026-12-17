@@ -480,9 +480,8 @@ class TestStatusRowKeepsGenerationLabel:
         assert t.status_tool_emoji == "🎨"
         # The newest step still owns the panel/sticky view.
         assert t.last_tool_names == ("Read", "读取文件")
-        # What the card row itself renders (EN SPACE pad, emoji, name).
         row = _loading_status_text(t.status_tool_names, emoji=t.status_tool_emoji)
-        assert row["i18n_content"]["zh_cn"] == "\u2002\u2002🎨 GPT · 生成图片"
+        assert row["i18n_content"]["zh_cn"] == "🎨 GPT · 生成图片"
 
     def test_terminal_image_script_keeps_the_label(self) -> None:
         """A script row aliased to the GPT family counts as generation too."""
@@ -538,29 +537,31 @@ class TestLoadingStatusText:
         assert _loading_status_text(None)["tag"] == _loading_status_text(("Terminal", "终端命令"))["tag"]
 
     def test_chinese_rendering(self) -> None:
-        """Locks the exact row format: pad + emoji + name, and no verb prefix.
-
-        The tool titles are already verb phrases (读取文件, 写入文件), so a
-        prefix would be a third thing saying "in progress" after the spinner
-        and the emoji. The two leading spaces are EN SPACE (U+2002), not
-        ASCII — a leading ASCII run is the sort of thing a renderer collapses.
-        """
+        """Only the emoji and name belong in the text, with no layout padding."""
         text = _loading_status_text(("Terminal", "终端命令"), emoji="🖥️")
-        assert text["i18n_content"]["zh_cn"] == "  🖥️ 终端命令"
-        assert text["i18n_content"]["en_us"] == "  🖥️ Terminal"
+        assert text["i18n_content"]["zh_cn"] == "🖥️ 终端命令"
+        assert text["i18n_content"]["en_us"] == "🖥️ Terminal"
         assert "正在调用" not in text["i18n_content"]["zh_cn"]
         assert "Calling" not in text["i18n_content"]["en_us"]
 
     def test_renders_without_emoji(self) -> None:
         """An unmapped tool still renders — emoji is decoration, not structure."""
         text = _loading_status_text(("Mystery", "神秘工具"))
-        assert text["i18n_content"]["zh_cn"] == "  神秘工具"
+        assert text["i18n_content"]["zh_cn"] == "神秘工具"
 
     def test_label_lands_in_the_spinner_row(self) -> None:
         el = _loading_element(("Read", "读取文件"), emoji="📄")
         assert el["element_id"] == _LOADING_ELEMENT_ID
         assert _spinner_icon(el)["tag"] == "custom_icon"  # the three dots
-        assert _row_text(el)["i18n_content"]["zh_cn"] == "  📄 读取文件"
+        assert _row_text(el)["i18n_content"]["zh_cn"] == "📄 读取文件"
+
+    @pytest.mark.parametrize("brand", [None, "github"])
+    def test_spinner_spacing_is_independent_of_text_and_brand(self, brand) -> None:
+        row = _loading_element(("GitHub", "GitHub"), emoji="🐙", brand=brand)
+        assert row["horizontal_spacing"] == "4px"
+        assert all(col["vertical_align"] == "center" for col in row["columns"])
+        assert "margin" not in row["columns"][1]["elements"][0]
+        assert _row_text(row)["content"] == ("GitHub" if brand else "🐙 GitHub")
 
     def test_spinner_row_adds_no_elements(self) -> None:
         from hermes_lark_streaming.cardkit.elements import _count_tag_objects
@@ -619,6 +620,18 @@ class TestLabelReachedFromRealFlush:
                 ):
                     found.append(action["params"]["partial_element"])
         return found
+
+    def test_grouped_directory_preview_keeps_only_target_on_flush(self) -> None:
+        session, ctrl, client, loop = self._session_and_ctrl()
+        try:
+            session.tool_use.record_start("terminal", "ls -la AI + 2 commands")
+            session.unified_state.on_tool_event(is_new_tool=True)
+            loop.run_until_complete(ctrl._do_unified_flush(session))
+        finally:
+            loop.close()
+        row = self._label_updates(client)[-1]
+        assert _row_text(row)["i18n_content"]["zh_cn"] == "📂 浏览目录 · AI"
+        assert row["horizontal_spacing"] == _loading_element()["horizontal_spacing"] == "4px"
 
     def test_label_pushed_on_first_tool_event(self) -> None:
         """This is the case that shipped broken: panel gets built, label didn't."""

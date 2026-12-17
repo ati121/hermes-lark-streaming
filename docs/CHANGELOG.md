@@ -4,6 +4,19 @@ This public changelog intentionally omits deployment topology, private service
 identifiers, production log excerpts, credentials, and environment-specific
 filesystem paths.
 
+## v1.74 (2026-12-17, personal fork)
+
+### Changed — cleaner status row
+
+- Remove the extra command count from tool labels. A grouped preview such as
+  `ls -la AI + 2 commands` now shows only `浏览目录 · AI`.
+- Align the loading animation and tool label with a native 4px column gap
+  instead of stacked indentation, keeping both columns vertically centered.
+
+### Validation
+
+- Full default suite: **2,580 passed**. No live Feishu messages were sent.
+
 ## v1.73 (2026-12-17, personal fork)
 
 ### Added — interactive execution history

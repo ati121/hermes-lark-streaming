@@ -425,8 +425,8 @@ def _loading_status_text(
     The tool name carries no verb prefix: the spinner already reads as "in
     progress" and every tool title is itself a verb phrase (读取文件,
     写入文件), so a prefix would be the third thing saying the same word.
-    ``emoji`` and the leading space are what give the row its shape; a
-    ``branded`` row drops it because its real artwork sits in the icon slot.
+    The column gap separates the animation from the label. A ``branded`` row
+    omits the emoji because its real artwork sits in the icon slot.
 
     Stays ``plain_text`` in every state — Feishu rejects a changed ``tag`` on a
     partial update, so the blank and labelled forms must share one tag. That
@@ -440,11 +440,8 @@ def _loading_status_text(
         return {"tag": "plain_text", "content": " "}
     is_openviking = status_key == "openviking_recall" or bool(label and label[0].startswith("OpenViking · "))
     mark = f"{emoji} " if emoji and not is_openviking and not branded else ""
-    # EN SPACEs, not ASCII: a leading ASCII run is the kind of thing a renderer
-    # feels free to collapse, and this gap is doing layout work.
-    pad = "  "
-    en_text = _display_prefix(f"{pad}{mark}{en_text}", byte_limit=192)
-    zh_text = _display_prefix(f"{pad}{mark}{zh_text}", byte_limit=192)
+    en_text = _display_prefix(f"{mark}{en_text}", byte_limit=192)
+    zh_text = _display_prefix(f"{mark}{zh_text}", byte_limit=192)
     text: dict[str, Any] = {
         "tag": "plain_text",
         "content": en_text,
@@ -504,7 +501,7 @@ def _loading_element(
         "tag": "column_set",
         "element_id": _LOADING_ELEMENT_ID,
         "flex_mode": "none",
-        "horizontal_spacing": "0px",
+        "horizontal_spacing": "4px",
         "margin": _STATUS_ROW_INSET,
         "columns": [
             {
@@ -524,7 +521,7 @@ def _loading_element(
                 "width": "weighted",
                 "weight": 1,
                 "vertical_align": "center",
-                "elements": [{**cell, "margin": "0px 0px 0px 6px"}],
+                "elements": [cell],
             },
         ],
     }
