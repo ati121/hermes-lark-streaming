@@ -632,6 +632,7 @@ class TestLabelReachedFromRealFlush:
         row = self._label_updates(client)[-1]
         assert _row_text(row)["i18n_content"]["zh_cn"] == "📂 浏览目录 · AI"
         assert row["horizontal_spacing"] == _loading_element()["horizontal_spacing"] == "4px"
+        assert row["margin"] == "0px 0px 0px 8px"
 
     def test_label_pushed_on_first_tool_event(self) -> None:
         """This is the case that shipped broken: panel gets built, label didn't."""

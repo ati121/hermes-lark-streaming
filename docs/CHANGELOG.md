@@ -4,6 +4,31 @@ This public changelog intentionally omits deployment topology, private service
 identifiers, production log excerpts, credentials, and environment-specific
 filesystem paths.
 
+## v1.80 (2026-12-18, personal fork)
+
+### Added — time to first token in the card footer
+
+- Show the average time to first token for the current turn alongside weighted
+  generation speed, for example `TTFT 1.2s · 50 token/s`. The optional `ttft`
+  field lets you position it separately without duplication.
+- Count valid first-token timings even when a request is too short to measure
+  speed. Show TTFT on its own when no speed sample qualifies.
+
+### Changed — speed sampling and card layout
+
+- Include valid decode windows of 0.5 seconds or longer. Keep the existing
+  weighted calculation and buffered-burst checks. Log sample coverage and
+  skip reasons and omit the coverage ratio from the footer.
+- Collapse tool-step errors by default. Expand the red `Error` panel to see
+  the details. Keep the panel with its tool step during pagination.
+- Separate card sections by 12px and add 4px above subsequent top-level
+  paragraphs for a total gap of 16px on reply and static cards.
+
+### Validation
+
+- The default test suite passed all **2,713 tests**. Offline stream replay
+  verified the 0.5-second cutoff, weighted speed and independent TTFT.
+
 ## v1.79 (2026-12-17, personal fork)
 
 ### Changed — consistent spacing for all top-level paragraphs

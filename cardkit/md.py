@@ -48,9 +48,14 @@ _RE_BOLD_HEADING = re.compile(
     re.IGNORECASE,
 )
 _MAX_ANSWER_SPACING_BLOCKS = 64
-SPACING_TOP_MARGIN = "12px 0px 0px 0px"
+# Card body spacing separates panels, dividers, footers and the tool status row
+# by 12px; adding 4px on later paragraph blocks gives 16px between paragraphs.
+BODY_VERTICAL_SPACING = "12px"
+SPACING_TOP_MARGIN = "4px 0px 0px 0px"
 
 __all__ = [
+    "BODY_VERTICAL_SPACING",
+    "SPACING_TOP_MARGIN",
     "_MAX_CRON_TABLES",
     "_downgrade_tables",
     "_find_tables_outside_code_blocks",

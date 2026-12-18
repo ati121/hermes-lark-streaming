@@ -22,7 +22,7 @@ _stream_timing = shared_object(
     "speed.stream_timing", lambda: ContextVar("hls_stream_timing", default=None),
 )
 _observer_lock = shared_object("speed.observer_lock", Lock)
-_MIN_DECODE_SECONDS = 1.0
+_MIN_DECODE_SECONDS = 0.5
 _MAX_DECODE_TPS = 10000.0
 
 
@@ -146,6 +146,36 @@ def _chunk_sizes(chunk: Any) -> tuple[int, int, int]:
     return text, reasoning, tool
 
 
+def _ttft_only_content(chunk: Any) -> bool:
+    """Extra first-token signals that v1.79 did not use for decode speed."""
+    for choice in _field(chunk, "choices") or ():
+        delta = _field(choice, "delta")
+        extra = _field(delta, "model_extra")
+        for name in ("content", "refusal", "reasoning_content", "reasoning", "reasoning_text", "reasoning_details"):
+            value = _field(delta, name) or _field(extra, name)
+            if _text_size(value) or (
+                isinstance(value, (list, tuple))
+                and any(_text_size(_field(part, "summary")) for part in value)
+            ):
+                return True
+    kind = _field(chunk, "type")
+    if kind == "content_block_start":
+        block = _field(chunk, "content_block")
+        if _field(block, "type") == "redacted_thinking":
+            return bool(_text_size(_field(block, "data")))
+        return _field(block, "type") == "server_tool_use" and bool(_text_size(_field(block, "name")))
+    if kind == "response.output_item.added":
+        item = _field(chunk, "item")
+        return "function_call" in str(_field(item, "type") or "") and bool(
+            _text_size(_field(item, "name")) or _text_size(_field(item, "arguments"))
+        )
+    if kind in ("response.text.delta", "response.refusal.delta") or (
+        isinstance(kind, str) and kind.startswith("response.") and "reasoning" in kind and "delta" in kind
+    ):
+        return bool(_text_size(_field(chunk, "delta")))
+    return False
+
+
 @dataclass
 class StreamTiming:
     session_id: str
@@ -155,12 +185,24 @@ class StreamTiming:
     events: list[tuple[float, int, int, int]] = field(default_factory=list)
     overflow: bool = False
     streams: int = 0
+    started: float | None = None
+    ttft_first: float | None = None
+    octopus: bool = False
+    created: float | None = None
+    last_skip_reason: str | None = None
 
     def observe(self, chunk: Any) -> None:
+        if self.octopus and self.created is None and _field(chunk, "type") == "response.created":
+            self.created = monotonic()
+            return
         sizes = _chunk_sizes(chunk)
         if not any(sizes):
+            if self.ttft_first is None and _ttft_only_content(chunk):
+                self.ttft_first = monotonic()
             return
         now = monotonic()
+        if self.ttft_first is None:
+            self.ttft_first = now
         if self.first is None:
             self.first = now
         if len(self.events) >= 65536:
@@ -169,8 +211,10 @@ class StreamTiming:
         self.events.append((now, *sizes))
 
     def decode(self, usage: dict | None) -> tuple[int | None, float]:
+        self.last_skip_reason = None
         output = _output_tokens(usage)
         if output is None or self.first is None or self.ended is None or self.overflow or self.streams != 1:
+            self.last_skip_reason = "no_usage" if output is None else "no_stream"
             return None, 0.0
         reasoning = _count((usage or {}).get("reasoning_tokens")) or 0
         first_text = next((at for at, text, _, _ in self.events if text), None)
@@ -179,6 +223,7 @@ class StreamTiming:
         events = self.events
         if reasoning:
             if reasoning > output:
+                self.last_skip_reason = "hidden_reasoning"
                 return None, 0.0
             if first_text is not None:
                 output -= reasoning
@@ -187,11 +232,14 @@ class StreamTiming:
             elif first_reasoning is not None:
                 start = first_reasoning
             else:
+                self.last_skip_reason = "hidden_reasoning"
                 return None, 0.0
         if output <= 0:
+            self.last_skip_reason = "no_usage"
             return None, 0.0
         seconds = self.ended - start
-        if seconds <= _MIN_DECODE_SECONDS or output > _MAX_DECODE_TPS * seconds:
+        if seconds < _MIN_DECODE_SECONDS or output > _MAX_DECODE_TPS * seconds:
+            self.last_skip_reason = "short" if seconds < _MIN_DECODE_SECONDS else "max_tps"
             return None, 0.0
         # Magpie's 10%-90% content flow detects a buffered burst, not decode.
         size = sum(text + think + tool for _, text, think, tool in events)
@@ -205,8 +253,20 @@ class StreamTiming:
                 upper = at
         flow = (upper - lower) / 0.8 if lower is not None and upper is not None else 0.0
         if flow <= 0 or flow * 4 < seconds:
+            self.last_skip_reason = "burst"
             return None, 0.0
         return output, seconds
+
+    def ttft(self) -> float | None:
+        first = self.ttft_first if self.ttft_first is not None else self.first
+        if self.started is None or first is None or self.streams != 1:
+            return None
+        if self.created is not None:
+            first = self.created
+        seconds = first - self.started
+        if not math.isfinite(seconds) or seconds <= 0:
+            return None
+        return seconds
 
 
 class _ObservedStream:
@@ -264,6 +324,8 @@ def _install_stream_observer_locked() -> None:
             return original(request, stream_factory, **kwargs)
 
         def observed_factory(next_request):
+            if timing.first is None:
+                timing.started = monotonic()
             raw = stream_factory(next_request)
             # Some providers ignore stream=True and return a completed object.
             predicate = kwargs.get("completed_response_predicate")
@@ -285,19 +347,37 @@ class RequestTotals:
     measured: int = 0
     output_tokens: int = 0
     seconds: float = 0.0
+    ttft_requests: int = 0
+    ttft_seconds: float = 0.0
+    skipped: dict[str, int] = field(default_factory=dict)
     _lock: Any = field(default_factory=Lock, repr=False)
 
     def start(self) -> None:
         with self._lock:
             self.requests += 1
 
-    def record(self, output: int | None, seconds: float) -> None:
+    def record(
+        self,
+        output: int | None,
+        seconds: float,
+        ttft_seconds: float | None = None,
+        skip_reason: str | None = None,
+    ) -> None:
         with self._lock:
+            if ttft_seconds is not None and math.isfinite(ttft_seconds) and ttft_seconds > 0:
+                self.ttft_requests += 1
+                self.ttft_seconds += ttft_seconds
             if output is None or not math.isfinite(seconds) or seconds <= 0:
+                if skip_reason:
+                    self.skipped[skip_reason] = self.skipped.get(skip_reason, 0) + 1
                 return
             self.measured += 1
             self.output_tokens += output
             self.seconds += seconds
+
+    def skip_summary(self) -> str:
+        with self._lock:
+            return ",".join(f"{k}:{v}" for k, v in sorted(self.skipped.items()) if v)
 
     def footer(self) -> dict[str, int | float]:
         with self._lock:
@@ -305,12 +385,15 @@ class RequestTotals:
                 "speed_requests": self.measured,
                 "speed_total_requests": self.requests,
             }
-            # Keep every measured request in both sums. The renderer labels a
-            # subset explicitly instead of hiding the entire rate.
             if self.measured:
                 result.update(
                     speed_output_tokens=self.output_tokens,
                     speed_request_seconds=self.seconds,
+                )
+            if self.ttft_requests:
+                result.update(
+                    speed_ttft_seconds=self.ttft_seconds,
+                    speed_ttft_requests=self.ttft_requests,
                 )
             return result
 
@@ -327,16 +410,23 @@ def _speed_footer(ctx: dict) -> dict[str, int | float]:
     result = turn.footer()
     measured = int(result.get("speed_requests", 0) or 0)
     requests = int(result.get("speed_total_requests", 0) or 0)
+    ttft_reqs = int(result.get("speed_ttft_requests", 0) or 0)
+    ttft_avg = float(result.get("speed_ttft_seconds", 0.0) or 0.0) / ttft_reqs if ttft_reqs else 0.0
+    seconds = result.get("speed_request_seconds", 0.0)
+    rate = result.get("speed_output_tokens", 0) / seconds if seconds else 0.0
     if measured != requests:
+        skip = turn.skip_summary()
         _logger.info(
-            "HLS: speed partial scope=turn measured=%s requests=%s",
-            measured, requests,
+            "HLS: speed partial scope=turn measured=%s/%s output=%s decode_seconds=%.3f ttft_avg=%.3f tps=%.2f%s",
+            measured, requests, result.get("speed_output_tokens", 0),
+            seconds, ttft_avg, rate,
+            f" skip={skip}" if skip else "",
         )
     else:
         _logger.info(
-            "HLS: speed measured scope=turn requests=%s output=%s decode_seconds=%.3f",
+            "HLS: speed measured scope=turn requests=%s output=%s decode_seconds=%.3f ttft_avg=%.3f tps=%.2f",
             measured, result.get("speed_output_tokens", 0),
-            result.get("speed_request_seconds", 0.0),
+            seconds, ttft_avg, rate,
         )
     return result
 
@@ -363,7 +453,10 @@ def _wrap_api_usage(agent: Any, original: Callable) -> Callable:
         if id(agent) in active:
             return original(*args, **kwargs)
         token = _active_calls.set((*active, id(agent)))
-        timing = StreamTiming(str(getattr(agent, "session_id", None) or ""))
+        timing = StreamTiming(
+            str(getattr(agent, "session_id", None) or ""),
+            octopus=str(getattr(agent, "model", "")).lower().startswith("octopus/"),
+        )
         timing_token = _stream_timing.set(timing)
         totals.start()
         try:
@@ -373,14 +466,16 @@ def _wrap_api_usage(agent: Any, original: Callable) -> Callable:
                 output, seconds = timing.decode(_snapshot_usage(_field(response, "usage")))
             except Exception:
                 _logger.debug("HLS: response usage unavailable for speed", exc_info=True)
-            totals.record(output, seconds)
+            ttft = timing.ttft()
+            totals.record(output, seconds, ttft, skip_reason=timing.last_skip_reason)
             _logger.debug(
-                "HLS: speed request measured=%s output=%s decode_seconds=%.3f streams=%d events=%d",
-                output is not None, output, seconds, timing.streams, len(timing.events),
+                "HLS: speed request measured=%s output=%s decode_seconds=%.3f ttft_seconds=%s skip=%s streams=%d events=%d",
+                output is not None, output, seconds, f"{ttft:.3f}" if ttft is not None else None,
+                timing.last_skip_reason, timing.streams, len(timing.events),
             )
             return response
         except BaseException:
-            totals.record(None, 0.0)
+            totals.record(None, 0.0, skip_reason="error")
             raise
         finally:
             _stream_timing.reset(timing_token)

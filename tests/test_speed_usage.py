@@ -89,8 +89,11 @@ def make_agent(monkeypatch):
     _thread_local_ctx.data = previous
 
 
-def _call(agent, start, end, method="_interruptible_streaming_api_call", **kwargs):
-    with patch("hermes_lark_streaming.patching.usage.monotonic", side_effect=[start, end, end]):
+def _call(agent, start, end, method="_interruptible_streaming_api_call", ttft=0.0, **kwargs):
+    with patch(
+        "hermes_lark_streaming.patching.usage.monotonic",
+        side_effect=[start - ttft, start, end, end],
+    ):
         return getattr(agent, method)({}, **kwargs)
 
 
@@ -134,7 +137,7 @@ def test_capture_preserves_response_and_provider_usage(make_agent, method):
     usage["completion_tokens"] = 1
     assert totals.footer()["speed_output_tokens"] == 135
     assert totals.footer()["speed_request_seconds"] == 3
-    assert _speed(totals.footer()) == "45 t/s"
+    assert _speed(totals.footer()) == "45 token/s"
     assert agent._last_turn_usage == {"output_tokens": 9999}
 
 
@@ -151,7 +154,7 @@ def test_weighted_average_includes_all_requests_not_tool_wait(make_agent):
         "speed_output_tokens": 1000, "speed_request_seconds": 11,
         "speed_requests": 2, "speed_total_requests": 2,
     }
-    assert _speed(footer) == "91 t/s"  # Not mean(50, 100) = 75.
+    assert _speed(footer) == "91 token/s"  # 1000 output tokens over 11 seconds.
 
 
 @pytest.mark.asyncio
@@ -169,7 +172,7 @@ async def test_same_session_question_has_its_own_weighted_rate(make_agent, secon
         ))
         for index in range(12 if first_turn else 15):
             start = index * 20 + 1
-            seconds = 2 if first_turn else (0.5 if index == 0 else 9)
+            seconds = 2 if first_turn else (0.49 if index == 0 else 9)
             _call(agent, start, start + seconds)
         return {"final_response": "done"}
 
@@ -191,19 +194,19 @@ async def test_same_session_question_has_its_own_weighted_rate(make_agent, secon
     assert first_footer["speed_requests"] == 12
     assert first_footer["speed_output_tokens"] == 1200
     assert first_footer["speed_request_seconds"] == 24
-    assert _speed(first_footer) == "50 t/s"
+    assert _speed(first_footer) == "50 token/s"
     assert second_footer["speed_total_requests"] == 15
     if second_turn_measurable:
         assert second_footer["speed_requests"] == 14
         assert second_footer["speed_output_tokens"] == 12600
         assert second_footer["speed_request_seconds"] == 126
-        assert _speed(second_footer) == "100 t/s (14/15)"
+        assert _speed(second_footer) == "100 token/s"
     else:
         assert second_footer["speed_requests"] == 0
         assert "speed_output_tokens" not in second_footer
         assert _speed(second_footer) is None
     assert contexts[0]["_speed_totals"] is not contexts[1]["_speed_totals"]
-    assert _speed(_speed_footer(contexts[0])) == "50 t/s"
+    assert _speed(_speed_footer(contexts[0])) == "50 token/s"
 
 
 @pytest.mark.parametrize("auxiliary", [
@@ -253,7 +256,7 @@ def test_compaction_keeps_entire_question_rate_and_excludes_auxiliary(make_agent
     assert footer["speed_request_seconds"] == 11
     assert footer["speed_requests"] == 2
     assert footer["speed_total_requests"] == 2
-    assert _speed(footer) == "91 t/s"
+    assert _speed(footer) == "91 token/s"
 
 
 def test_cached_agent_resets_only_when_turn_changes(make_agent):
@@ -271,8 +274,8 @@ def test_cached_agent_resets_only_when_turn_changes(make_agent):
     assert agent._interruptible_streaming_api_call is wrapped
     assert _speed(_speed_footer(_msg_ctx.get())) is None
     _call(agent, 20, 25)
-    assert _speed(_speed_footer(old_ctx)) == "50 t/s"
-    assert _speed(_speed_footer(_msg_ctx.get())) == "20 t/s"
+    assert _speed(_speed_footer(old_ctx)) == "50 token/s"
+    assert _speed(_speed_footer(_msg_ctx.get())) == "20 token/s"
 
 
 @pytest.mark.parametrize("outcome", ["missing", "exception", "unreadable"])
@@ -298,7 +301,7 @@ def test_incomplete_request_uses_measured_subset_with_coverage(make_agent, outco
         "speed_output_tokens": 135, "speed_request_seconds": 2.0,
         "speed_requests": 1, "speed_total_requests": 2,
     }
-    assert _speed(footer) == "68 t/s (1/2)"
+    assert _speed(footer) == "68 token/s"
 
 
 def test_old_canonical_usage_is_not_a_current_turn_measurement(make_agent):
@@ -313,7 +316,7 @@ def test_nested_stream_to_nonstream_fallback_is_not_double_counted(make_agent):
     _maybe_wrap_callbacks(agent)
     _call(agent, 1, 3)
     assert _speed_footer(_msg_ctx.get())["speed_total_requests"] == 1
-    assert _speed(_speed_footer(_msg_ctx.get())) == "50 t/s"
+    assert _speed(_speed_footer(_msg_ctx.get())) == "50 token/s"
 
 
 def test_inflight_request_keeps_old_owner_when_agent_is_rebound(make_agent):
@@ -329,7 +332,7 @@ def test_inflight_request_keeps_old_owner_when_agent_is_rebound(make_agent):
 
     agent.during = change_turn
     _call(agent, 1, 3)
-    assert _speed(_speed_footer(old_ctx)) == "50 t/s"
+    assert _speed(_speed_footer(old_ctx)) == "50 token/s"
     assert _speed(_speed_footer(new_ctx)) is None
 
 
@@ -343,8 +346,8 @@ def test_live_context_wins_over_rebound_agent_totals(make_agent):
     _call(agent, 1, 6)
     _msg_ctx.set(old_turn)
     _call(agent, 10, 12)
-    assert _speed(_speed_footer(old_turn)) == "50 t/s"
-    assert _speed(_speed_footer(new_turn)) == "20 t/s"
+    assert _speed(_speed_footer(old_turn)) == "50 token/s"
+    assert _speed(_speed_footer(new_turn)) == "20 token/s"
 
 
 def test_replacement_agent_keeps_previous_requests_in_same_turn(make_agent):
@@ -356,7 +359,7 @@ def test_replacement_agent_keeps_previous_requests_in_same_turn(make_agent):
     _call(replacement, 10, 19)
     footer = _speed_footer(_msg_ctx.get())
     assert footer["speed_requests"] == 2
-    assert _speed(footer) == "91 t/s"
+    assert _speed(footer) == "91 token/s"
 
 
 def test_nonstream_request_does_not_use_full_request_latency(make_agent):
@@ -370,7 +373,7 @@ def test_nonstream_request_does_not_use_full_request_latency(make_agent):
         "speed_output_tokens": 100, "speed_request_seconds": 2.0,
         "speed_requests": 1, "speed_total_requests": 2,
     }
-    assert _speed(footer) == "50 t/s (1/2)"
+    assert _speed(footer) == "50 token/s"
 
 
 @pytest.mark.asyncio
@@ -402,7 +405,7 @@ async def test_eventless_continuation_keeps_entire_card_totals(make_agent):
         assert footer["speed_total_requests"] == 4
         assert footer["speed_output_tokens"] == 400
         assert footer["speed_request_seconds"] == 8
-        assert _speed(footer) == "50 t/s"
+        assert _speed(footer) == "50 token/s"
         data = {**footer, "api_calls": call.kwargs["api_calls"]}
         assert _render_footer_field("api_calls", data, False, False, False)[0] == "API 4"
 
@@ -430,7 +433,7 @@ def test_worker_registry_context_shares_totals_with_gateway(make_agent):
         _maybe_wrap_callbacks(agent)
         _call(agent, 1, 3)
         assert agent._hls_speed_totals is totals
-        assert _speed(_speed_footer(ctx)) == "50 t/s"
+        assert _speed(_speed_footer(ctx)) == "50 token/s"
     finally:
         with _session_contexts_lock:
             _session_contexts.pop(agent.session_id, None)
@@ -501,7 +504,7 @@ async def test_gateway_aggregates_all_tool_rounds_independent_of_text_delivery(m
     assert session.footer["speed_request_seconds"] == 11
     assert session.footer["speed_requests"] == 2
     assert _render_footer_field("api_calls", session.footer, False, False, False)[0] == "API 2"
-    assert _speed(session.footer) == "91 t/s"
+    assert _speed(session.footer) == "91 token/s"
     assert usage == _chat_usage(output=100, reasoning=0, total=126)
 
 
@@ -521,7 +524,7 @@ async def test_background_completion_receives_aggregate(make_agent):
     ) as completed:
         result = await _wrap_run_background_task(run)(SimpleNamespace(), "question", source, "test-task")
     assert result["_hls_card_sent"] is True
-    assert _speed(completed.call_args.kwargs["tokens"]) == "50 t/s"
+    assert _speed(completed.call_args.kwargs["tokens"]) == "50 token/s"
     assert completed.call_args.kwargs["tokens"]["speed_requests"] == 2
 
 
@@ -552,10 +555,10 @@ async def test_recursive_interrupt_has_independent_request_totals(make_agent):
 
     child_completion, parent_completion = completed.call_args_list
     assert child_completion.kwargs["message_id"] == "child-message"
-    assert _speed(child_completion.kwargs["tokens"]) == "20 t/s"
+    assert _speed(child_completion.kwargs["tokens"]) == "20 token/s"
     assert child_completion.kwargs["tokens"]["speed_total_requests"] == 2
     assert parent_completion.kwargs["aborted"] is True
-    assert _speed(_speed_footer(parent)) == "50 t/s"
+    assert _speed(_speed_footer(parent)) == "50 token/s"
     assert _msg_ctx.get()["_speed_totals"] is parent_totals
 
 
@@ -569,7 +572,7 @@ def test_zero_output_request_has_no_decode_window(make_agent):
     assert footer["speed_total_requests"] == 2
     assert footer["speed_output_tokens"] == 100
     assert footer["speed_request_seconds"] == 3.0
-    assert _speed(footer) == "33 t/s (1/2)"
+    assert _speed(footer) == "33 token/s"
 
 
 @pytest.mark.parametrize("seconds", [0, -1, float("inf"), float("nan")])
@@ -579,4 +582,33 @@ def test_unusable_request_clock_is_excluded_from_partial_average(seconds):
     totals.record(100, 2)
     totals.start()
     totals.record(100, seconds)
-    assert _speed(totals.footer()) == "50 t/s (1/2)"
+    assert _speed(totals.footer()) == "50 token/s"
+
+
+def test_half_second_counts_toward_weighted_speed_but_shorter_only_toward_ttft(make_agent):
+    agent = make_agent(_chat_usage(output=100, reasoning=0, total=126))
+    _maybe_wrap_callbacks(agent)
+    _call(agent, 5.0, 5.499, ttft=1.0)
+    _call(agent, 10.0, 10.5, ttft=2.0)
+    _call(agent, 15.0, 17.0, ttft=3.0)
+    footer = _speed_footer(_msg_ctx.get())
+    assert footer["speed_requests"] == 2
+    assert footer["speed_total_requests"] == 3
+    assert footer["speed_output_tokens"] == 200
+    assert footer["speed_request_seconds"] == 2.5
+    assert footer["speed_ttft_requests"] == 3
+    assert footer["speed_ttft_seconds"] == 6.0
+    assert _speed(footer) == "TTFT 2.0s · 80 token/s"
+
+
+def test_turn_average_ttft_includes_short_requests_and_formats_before_speed(make_agent):
+    agent = make_agent(_chat_usage(output=100, reasoning=0, total=126))
+    _maybe_wrap_callbacks(agent)
+    # Short tool-call request (0.05s decode -> excluded from decode speed, included in TTFT).
+    _call(agent, 5.0, 5.05, ttft=1.0)
+    # Measurable decode request (2.0s decode, 50 token/s, 3.0s TTFT).
+    _call(agent, 15.0, 17.0, ttft=3.0)
+    footer = _speed_footer(_msg_ctx.get())
+    assert footer["speed_ttft_requests"] == 2
+    assert footer["speed_ttft_seconds"] == pytest.approx(4.0)
+    assert _speed(footer) == "TTFT 2.0s · 50 token/s"

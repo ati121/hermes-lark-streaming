@@ -52,7 +52,7 @@ def test_real_margins_keep_device_size_aliases_and_unique_ids() -> None:
     elements = build_answer_elements(f"Before\n\n{_TABLE}\n\nAfter", text_sizes=sizes)
     assert [element["content"] for element in elements] == ["Before", _TABLE, "After"]
     assert [element["margin"] for element in elements] == [
-        "0px 0px 0px 0px", "12px 0px 0px 0px", "12px 0px 0px 0px",
+        "0px 0px 0px 0px", "4px 0px 0px 0px", "4px 0px 0px 0px",
     ]
     assert len({element["element_id"] for element in elements}) == 3
     assert all(len(element["element_id"]) <= 20 for element in elements)

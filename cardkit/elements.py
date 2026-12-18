@@ -57,6 +57,7 @@ __all__ = [
     '_compact',
     '_format_elapsed',
     '_format_speed',
+    '_format_ttft',
     '_build_unified_panel_placeholder',
     'build_unified_panel',
     'build_panel_header',
@@ -1145,30 +1146,42 @@ def _build_tool_step_output(
 ) -> dict | None:
     error_block = step.get("error_block")
     result_block = step.get("result_block")
+    tool_text_size = _role_text_size(text_sizes, "tool", default="notation")
 
-    lines: list[str] = []
     if error_block:
-        lines.append("**Error**")
-        lines.append(
-            error_block.get("fenced")
-            or _format_code_block(error_block.get("content", ""), error_block.get("language", "text"))
+        fenced = error_block.get("fenced") or _format_code_block(
+            error_block.get("content", ""), error_block.get("language", "text")
         )
-    elif result_block:
-        lines.append("**Result**")
-        lines.append(
-            result_block.get("fenced")
-            or _format_code_block(result_block.get("content", ""), result_block.get("language", "json"))
+        panel = _collapsible_panel(
+            expanded=False,
+            title_el={
+                "tag": "plain_text",
+                "content": "Error",
+                "text_color": "red",
+                "text_size": tool_text_size,
+            },
+            elements=[{
+                "tag": "markdown",
+                "content": fenced,
+                "text_size": tool_text_size,
+            }],
         )
+        panel["margin"] = "0px 0px 0px 22px"
+        panel["padding"] = "4px 8px 4px 8px"
+        return panel
 
-    if not lines:
-        return None
+    if result_block:
+        fenced = result_block.get("fenced") or _format_code_block(
+            result_block.get("content", ""), result_block.get("language", "json")
+        )
+        return {
+            "tag": "markdown",
+            "margin": "0px 0px 0px 22px",
+            "content": f"**Result**\n{fenced}",
+            "text_size": tool_text_size,
+        }
 
-    return {
-        "tag": "markdown",
-        "margin": "0px 0px 0px 22px",
-        "content": "\n".join(lines),
-        "text_size": _role_text_size(text_sizes, "tool", default="notation"),
-    }
+    return None
 
 def _tool_status_info(status: str) -> str:
     return {
@@ -1277,13 +1290,15 @@ def _build_footer_elements(
         fields = [["status", "elapsed", "context", "model"]]
 
     data = footer_data or {}
+    has_explicit_ttft = any("ttft" in row for row in fields)
+    render_data = {**data, "_ttft_explicit": True} if has_explicit_ttft else data
     en_lines: list[str] = []
     zh_lines: list[str] = []
     for row in fields:
         en_parts: list[str] = []
         zh_parts: list[str] = []
         for field in row:
-            en, zh = _render_footer_field(field, data, is_error, is_aborted, show_label)
+            en, zh = _render_footer_field(field, render_data, is_error, is_aborted, show_label)
             if en:
                 en_parts.append(en)
                 if zh:
@@ -1433,19 +1448,30 @@ def _render_footer_field(
             data.get("speed_output_tokens", 0) or 0,
             data.get("speed_request_seconds", 0) or 0,
         )
-        measured = data.get("speed_requests", 0)
-        requests = data.get("speed_total_requests", 0)
-        if (
-            val
-            and isinstance(measured, int)
-            and not isinstance(measured, bool)
-            and isinstance(requests, int)
-            and not isinstance(requests, bool)
-            and 0 < measured < requests
-        ):
-            val = f"{val} ({measured}/{requests})"
+        ttft_val = (
+            None
+            if data.get("_ttft_explicit")
+            else _format_ttft(
+                data.get("speed_ttft_seconds", 0) or 0,
+                data.get("speed_ttft_requests", 0) or 0,
+            )
+        )
+        if val and ttft_val:
+            en_speed, zh_speed = _labelled("speed", val, show_label)
+            return f"{ttft_val} · {en_speed}", f"{ttft_val} · {zh_speed}"
         if val:
             return _labelled("speed", val, show_label)
+        if ttft_val:
+            return ttft_val, ttft_val
+        return None, None
+
+    if name == "ttft":
+        ttft_val = _format_ttft(
+            data.get("speed_ttft_seconds", 0) or 0,
+            data.get("speed_ttft_requests", 0) or 0,
+        )
+        if ttft_val:
+            return ttft_val, ttft_val
         return None, None
 
     if name == "model":
@@ -1563,4 +1589,25 @@ def _format_speed(output_tokens: int, request_seconds: float) -> str | None:
     tps = output_tokens / request_seconds
     if not math.isfinite(tps):
         return None
-    return f"{tps:.1f} t/s" if tps < 10 else f"{round(tps)} t/s"
+    return f"{tps:.1f} token/s" if tps < 10 else f"{round(tps)} token/s"
+
+
+def _format_ttft(ttft_seconds: float, ttft_requests: int) -> str | None:
+    """Average time-to-first-token across measured requests in this turn."""
+    if (
+        isinstance(ttft_seconds, bool)
+        or not isinstance(ttft_seconds, (int, float))
+        or not math.isfinite(ttft_seconds)
+        or ttft_seconds <= 0
+    ):
+        return None
+    if (
+        isinstance(ttft_requests, bool)
+        or not isinstance(ttft_requests, int)
+        or ttft_requests <= 0
+    ):
+        return None
+    avg = ttft_seconds / ttft_requests
+    if not math.isfinite(avg) or avg <= 0:
+        return None
+    return f"TTFT {avg:.1f}s"

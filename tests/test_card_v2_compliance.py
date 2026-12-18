@@ -281,6 +281,24 @@ class TestCardJsonV2Structure:
         assert el["text_size"] == "hls_tool"
         assert "```json" in el["content"]
 
+    def test_tool_step_error_output_is_collapsed_panel(self) -> None:
+        el = _build_tool_step_output(
+            {"error_block": {"language": "text", "content": "exit 1\nTraceback..."}},
+            text_sizes={"tool": {"default": "x-small", "pc": "x-small", "mobile": "small"}},
+        )
+        assert el is not None
+        assert el["tag"] == "collapsible_panel"
+        assert el["expanded"] is False
+        assert el["margin"] == "0px 0px 0px 22px"
+        assert el["header"]["title"]["content"] == "Error"
+        assert el["header"]["title"]["text_color"] == "red"
+        assert el["header"]["title"]["text_size"] == "hls_tool"
+        assert len(el["elements"]) == 1
+        body = el["elements"][0]
+        assert body["tag"] == "markdown"
+        assert body["text_size"] == "hls_tool"
+        assert "```text" in body["content"]
+
     def test_reasoning_body_elements_use_markdown_component(self) -> None:
         from hermes_lark_streaming.cardkit.elements import _reasoning_body_element
 

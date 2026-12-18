@@ -44,7 +44,13 @@ def test_decode_excludes_prefill_and_host_teardown():
     ([(1, 0, 0, 10), (3, 0, 0, 10), (5, 0, 0, 10)], 5, _usage(800), (800, 4)),
     ([(1, 0, 0, 10), (3, 0, 0, 10), (5, 0, 0, 10)], 5, _usage(800, 700), (None, 0)),
     ([(8, 10, 0, 0)], 8.5, _usage(800), (None, 0)),
-    ([(1, 10, 0, 0), (1.9, 10, 0, 0)], 1.9, _usage(20), (None, 0)),
+    ([(1, 10, 0, 0), (1.499, 10, 0, 0)], 1.499, _usage(20), (None, 0)),
+    ([(1, 10, 0, 0), (1.5, 10, 0, 0)], 1.5, _usage(20), (20, 0.5)),
+    ([(1, 10, 0, 0), (1.5, 10, 0, 0)], 1.5, _usage(5001), (None, 0)),
+    ([(1, 10, 0, 0), (1.501, 10, 0, 0)], 1.501, _usage(20), (20, pytest.approx(0.501))),
+    ([(1, 10, 0, 0), (1.9, 10, 0, 0)], 1.9, _usage(20), (20, pytest.approx(0.9))),
+    ([(1, 10, 0, 0), (2, 10, 0, 0)], 2, _usage(20), (20, 1)),
+    ([(1, 10, 0, 0), (2.1, 10, 0, 0)], 2.1, _usage(20), (20, pytest.approx(1.1))),
     ([(1, 1, 0, 0), (9, 99, 0, 0)], 10, _usage(800), (None, 0)),
     ([(1, 0, 10, 0), (11, 50, 0, 0), (11.2, 50, 0, 0)], 11.2, _usage(550, 20), (None, 0)),
     ([(1, 10, 0, 0), (1.05, 10, 0, 0)], 1.05, _usage(100), (None, 0)),
@@ -142,8 +148,59 @@ def test_provider_measurement_survives_executor_prefetch_and_ui_delay(monkeypatc
         assert footer["speed_output_tokens"] == 400
         assert footer["speed_request_seconds"] == 2
         assert footer["speed_total_requests"] == 1
+        assert footer["speed_ttft_seconds"] == 8
+        assert footer["speed_ttft_requests"] == 1
     finally:
         _msg_ctx.reset(token)
+
+
+@pytest.mark.parametrize("chunk", [
+    {"choices": [{"delta": {"model_extra": {"reasoning": "think"}}}]},
+    {"choices": [{"delta": {"reasoning_details": [{"summary": "plan"}]}}]},
+    {"choices": [{"delta": {"refusal": "no"}}]},
+    {"type": "content_block_start", "content_block": {"type": "redacted_thinking", "data": "enc"}},
+    {"type": "content_block_start", "content_block": {"type": "server_tool_use", "name": "lookup"}},
+    {"type": "response.text.delta", "delta": "hello"},
+    {"type": "response.refusal.delta", "delta": "no"},
+    {"type": "response.reasoning_summary_text.delta", "delta": "plan"},
+    {"type": "response.reasoning_text.delta", "delta": "think"},
+    {"type": "response.output_item.added", "item": {"type": "function_call", "name": "terminal"}},
+])
+def test_ttft_signals_do_not_change_legacy_decode_start(chunk):
+    timing = StreamTiming("synthetic", started=0, streams=1)
+    with patch("hermes_lark_streaming.patching.usage.monotonic", side_effect=[2, 6, 7, 8]):
+        timing.observe(chunk)
+        for _ in range(3):
+            timing.observe({"type": "response.output_text.delta", "delta": "text"})
+    timing.ended = 8
+    assert timing.ttft() == 2
+    assert timing.decode(_usage(100)) == (100, 2)
+
+
+def test_octopus_ttft_and_legacy_answer_only_window_are_independent():
+    timing = StreamTiming("synthetic", started=0, streams=1, octopus=True)
+    with patch("hermes_lark_streaming.patching.usage.monotonic", side_effect=[2, 4, 8, 9, 10]):
+        timing.observe({"type": "response.created"})
+        timing.observe({"type": "response.reasoning_summary_text.delta", "delta": "plan"})
+        for _ in range(3):
+            timing.observe({"type": "response.output_text.delta", "delta": "text"})
+        timing.observe({"type": "response.completed"})
+    timing.ended = 10.5
+    assert timing.ttft() == 2
+    assert timing.decode(_usage(500, 400)) == (100, 2.5)
+
+
+def test_hidden_reasoning_tool_only_preserves_ttft_without_speed():
+    timing = StreamTiming("synthetic", started=0, streams=1, octopus=True)
+    with patch("hermes_lark_streaming.patching.usage.monotonic", side_effect=[2, 4, 8, 10]):
+        timing.observe({"type": "response.created"})
+        timing.observe({"type": "response.reasoning_summary_text.delta", "delta": "summary"})
+        for _ in range(2):
+            timing.observe({"type": "response.function_call_arguments.delta", "delta": "args"})
+    timing.ended = 10
+    assert timing.ttft() == 2
+    assert timing.decode(_usage(500, 400)) == (None, 0)
+    assert timing.last_skip_reason == "hidden_reasoning"
 
 
 def test_api_count_prefers_current_turn_over_session_total():

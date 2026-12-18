@@ -19,6 +19,7 @@ from .elements import (
 from .history import history_reserve
 from .i18n import _LOCALES, _T, _i18n, _t
 from .md import (
+    BODY_VERTICAL_SPACING,
     MAX_MARKDOWN_COMPONENT_TABLES,
     _downgrade_tables,
     _enforce_markdown_table_budget,
@@ -114,7 +115,7 @@ def build_streaming_card_v2(
                 "i18n_content": _t("processing"),
             },
         },
-        "body": {"vertical_spacing": "0px", "elements": elements},
+        "body": {"vertical_spacing": BODY_VERTICAL_SPACING, "elements": elements},
     }
     mapped_styles = build_card_text_size_style(text_sizes)
     if mapped_styles:
@@ -183,7 +184,7 @@ def _process_groups(rows: list[dict[str, Any]]):
                     detail.get("tag") == "div" and detail.get("text", {}).get("tag") == "plain_text"
                 ):
                     i += 1
-            if i < len(rows) and rows[i].get("tag") == "markdown":
+            if i < len(rows) and rows[i].get("tag") in ("markdown", "collapsible_panel"):
                 i += 1
         yield rows[start:i]
 
@@ -319,7 +320,7 @@ def build_interactive_card_v2(
             "locales": _LOCALES,
             "summary": _build_summary(summary),
         },
-        "body": {"vertical_spacing": "0px", "elements": elements},
+        "body": {"vertical_spacing": BODY_VERTICAL_SPACING, "elements": elements},
     }
     mapped_styles = build_card_text_size_style(text_sizes)
     if mapped_styles:

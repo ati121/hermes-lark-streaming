@@ -230,6 +230,27 @@ def test_model_activity_rebuilds_interactive_card_with_responding_status() -> No
         if element.get("element_id") == _LOADING_ELEMENT_ID
     )
     assert _row_text(spinner)["i18n_content"]["zh_cn"].endswith("模型处理中...")
+    assert spinner["margin"] == "0px 0px 0px 8px"
+
+
+def test_tool_status_has_its_own_gap_below_collapsed_panel() -> None:
+    ctrl = _setup_ctrl(linear=True)
+    session = _make_session("msg_tool_gap", linear=True)
+    session.interactive_mode = True
+    session.state = STREAMING
+    session._response_phase = "tool"
+    session.tool_use.record_start("web_extract", "https://example.org")
+    session.unified_state.on_tool_event(is_new_tool=True)
+
+    body = ctrl._build_interactive_linear_card(session)["body"]
+    panel, row = body["elements"][-2:]
+    assert panel["element_id"] == UNIFIED_PANEL_ELEMENT_ID
+    assert not panel["expanded"]
+    assert body["vertical_spacing"] == "12px"
+    assert row["element_id"] == _LOADING_ELEMENT_ID
+    assert "抓取网页" in _row_text(row)["i18n_content"]["zh_cn"]
+    assert row["margin"] == "0px 0px 0px 8px"
+    assert all(col["vertical_align"] == "center" for col in row["columns"])
 
 
 def test_compression_rebuilds_interactive_card_with_compressing_status() -> None:
@@ -818,7 +839,7 @@ class TestLinearDispatch:
             ]
             assert [element["content"] for element in answer] == ["Before table", table, "After table"]
             assert answer[0]["margin"] == "0px 0px 0px 0px"
-            assert all(element["margin"] == "12px 0px 0px 0px" for element in answer[1:])
+            assert all(element["margin"] == "4px 0px 0px 0px" for element in answer[1:])
 
     def test_cardkit_seal_uses_explicit_table_spacing(self) -> None:
         ctrl = _setup_ctrl(linear=True)
@@ -844,7 +865,7 @@ class TestLinearDispatch:
         )
         assert additions["type"] == "insert_after"
         assert [element["content"] for element in additions["elements"]] == [table, "After"]
-        assert all(element["margin"] == "12px 0px 0px 0px" for element in additions["elements"])
+        assert all(element["margin"] == "4px 0px 0px 0px" for element in additions["elements"])
 
     @pytest.mark.parametrize("chunking", ["whole", "boundaries", "characters"])
     def test_interactive_stream_preserves_spacing_after_list(self, chunking: str) -> None:
@@ -865,9 +886,9 @@ class TestLinearDispatch:
             card = ctrl._build_interactive_linear_card(session, final=final)
             answer = [el for el in card["body"]["elements"]
                       if el.get("element_id", "").startswith(ANSWER_ELEMENT_ID)]
-            assert card["body"]["vertical_spacing"] == "0px"
+            assert card["body"]["vertical_spacing"] == "12px"
             assert [el["content"] for el in answer] == ["- 第一项\n- 第二项", "📌 **说明**", "说明正文"]
-            assert all(el["margin"] == "12px 0px 0px 0px" for el in answer[1:])
+            assert all(el["margin"] == "4px 0px 0px 0px" for el in answer[1:])
 
     def test_cardkit_seal_inserts_list_spacing_without_changing_answer_tag(self) -> None:
         ctrl = _setup_ctrl(linear=True)
@@ -888,7 +909,7 @@ class TestLinearDispatch:
                          and a["params"]["target_element_id"] == ANSWER_ELEMENT_ID)
         assert additions["type"] == "insert_after"
         assert [el["content"] for el in additions["elements"]] == ["📌 **说明**", "说明正文"]
-        assert all(el["margin"] == "12px 0px 0px 0px" for el in additions["elements"])
+        assert all(el["margin"] == "4px 0px 0px 0px" for el in additions["elements"])
 
     def test_colored_heading_before_list_in_stream_and_cardkit_seal(self) -> None:
         ctrl = _setup_ctrl(linear=True)
@@ -904,7 +925,7 @@ class TestLinearDispatch:
             answer = [el for el in card["body"]["elements"]
                       if el.get("element_id", "").startswith(ANSWER_ELEMENT_ID)]
             assert [el["content"] for el in answer] == [heading, items]
-            assert answer[1]["margin"] == "12px 0px 0px 0px"
+            assert answer[1]["margin"] == "4px 0px 0px 0px"
 
         session._creation_stages.add("answer")
         actions = ctrl._build_seal_actions(
@@ -920,7 +941,7 @@ class TestLinearDispatch:
                          and a["params"]["target_element_id"] == ANSWER_ELEMENT_ID)
         assert additions["type"] == "insert_after"
         assert [el["content"] for el in additions["elements"]] == [items]
-        assert additions["elements"][0]["margin"] == "12px 0px 0px 0px"
+        assert additions["elements"][0]["margin"] == "4px 0px 0px 0px"
 
     def test_linear_thinking_dispatches(self) -> None:
         ctrl = _setup_ctrl()
@@ -979,7 +1000,7 @@ class TestLinearDispatch:
         assert session.footer["speed_recent_output_tokens"] == 200
         assert _render_footer_field(
             "speed", session.footer, is_error=False, is_aborted=False, show_label=False,
-        ) == ("30 t/s", "30 t/s")
+        ) == ("30 token/s", "30 token/s")
 
     def test_completed_never_infers_speed_from_text_or_wall_time(self) -> None:
         ctrl = _setup_ctrl()
@@ -1795,6 +1816,7 @@ class TestDoUnifiedFlush:
             if e.get("element_id") == _LOADING_ELEMENT_ID
         )
         assert "i18n_content" not in _row_text(spinner), "还没首字，spinner 不该抢先说思考中"
+        assert spinner["margin"] == "0px 0px 0px 8px"
         assert session._loading_status_key is None
         assert _LOADING_HINT_ELEMENT_ID in session.existing_elements
 

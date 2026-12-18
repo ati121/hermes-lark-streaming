@@ -11,6 +11,7 @@ from .elements import _escape_md
 from .i18n import _LOCALES, _T, _i18n
 from .md import (
     _MAX_CRON_TABLES,
+    BODY_VERTICAL_SPACING,
     SPACING_TOP_MARGIN,
     _downgrade_tables,
     _enforce_markdown_table_budget,
@@ -127,8 +128,8 @@ def _static_card_shell(elements: list[dict], *, streaming_mode: bool | None = No
     if streaming_mode is not None:
         config["streaming_mode"] = streaming_mode
     else:
-        # Cron and gateway paragraphs carry their own margins. Leave clarify controls alone.
-        body["vertical_spacing"] = "0px"
+        # Keep card-level sections at 12px; paragraphs add 4px for 16px total.
+        body["vertical_spacing"] = BODY_VERTICAL_SPACING
     return {
         "schema": "2.0",
         "config": config,

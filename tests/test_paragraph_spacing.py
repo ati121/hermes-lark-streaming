@@ -24,7 +24,7 @@ _SECTIONS = [
     "✅ <font color='green'>**进度**</font>",
     "- 已完成\n- 待处理",
 ]
-_MARGIN = "12px 0px 0px 0px"
+_MARGIN = "4px 0px 0px 0px"
 
 
 @pytest.mark.parametrize("final", [False, True])
@@ -40,7 +40,7 @@ def test_sections_get_one_margin_per_blank_line(final):
 def test_static_sections_and_chunk_boundary(builder):
     blocks = ["A" * 2300, "B" * 150, *_SECTIONS]
     body = builder("\n\n".join(blocks))["body"]
-    assert body["vertical_spacing"] == "0px"
+    assert body["vertical_spacing"] == "12px"
     assert [e["content"] for e in body["elements"]] == blocks
     assert all(e["margin"] == _MARGIN for e in body["elements"][1:])
 
@@ -60,7 +60,7 @@ def test_static_pages_keep_gaps_between_chunks_but_not_at_page_start(builder):
 
 
 def test_native_card_has_no_implicit_gap_before_seal():
-    assert build_streaming_card_v2()["body"]["vertical_spacing"] == "0px"
+    assert build_streaming_card_v2()["body"]["vertical_spacing"] == "12px"
 
 
 @pytest.mark.parametrize("block", [

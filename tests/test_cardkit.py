@@ -836,8 +836,8 @@ class TestSpeedFooterField:
     def test_uses_speed_request_seconds_window(self) -> None:
         """Use aggregate request seconds, not card wall time."""
         en, zh = _speed({"speed_output_tokens": 500, "speed_request_seconds": 10.0})
-        assert en == "50 t/s"
-        assert zh == "50 t/s"
+        assert en == "50 token/s"
+        assert zh == "50 token/s"
 
     def test_uses_matched_request_totals_instead_of_session_total(self) -> None:
         """Only matched per-turn request counters belong in the rate."""
@@ -848,7 +848,7 @@ class TestSpeedFooterField:
                 "speed_request_seconds": 2.0,
             },
         )
-        assert en == "50 t/s"
+        assert en == "50 token/s"
 
     def test_does_not_fall_back_to_cumulative_tokens(self) -> None:
         """Missing request usage must hide speed instead of mixing scopes."""
@@ -863,12 +863,12 @@ class TestSpeedFooterField:
     def test_slow_speed_keeps_one_decimal(self) -> None:
         """低于 10 t/s 保留一位小数，避免都显示成 0 或 9."""
         en, _ = _speed({"speed_output_tokens": 42, "speed_request_seconds": 10.0})
-        assert en == "4.2 t/s"
+        assert en == "4.2 token/s"
 
     def test_fast_speed_rounds_to_integer(self) -> None:
-        """10 t/s 及以上取整，小数位在这个量级没有意义."""
+        """10 token/s 及以上取整，小数位在这个量级没有意义."""
         en, _ = _speed({"speed_output_tokens": 1234, "speed_request_seconds": 10.0})
-        assert en == "123 t/s"
+        assert en == "123 token/s"
 
     def test_zero_output_tokens_returns_none(self) -> None:
         """没有输出 token 时不显示速度."""
@@ -883,7 +883,7 @@ class TestSpeedFooterField:
 
     def test_fast_request_is_not_hidden_by_old_chunk_threshold(self) -> None:
         assert _speed({"speed_output_tokens": 5, "speed_request_seconds": 0.01}) == (
-            "500 t/s", "500 t/s",
+            "500 token/s", "500 token/s",
         )
 
     @pytest.mark.parametrize("bad", [None, "2", True, -1, 0, float("nan"), float("inf")])
@@ -902,27 +902,62 @@ class TestSpeedFooterField:
         en, zh = _speed(
             {"speed_output_tokens": 500, "speed_request_seconds": 10.0}, show_label=True,
         )
-        assert en == "Speed 50 t/s"
-        assert zh == "速度 50 t/s"
+        assert en == "Speed 50 token/s"
+        assert zh == "速度 50 token/s"
 
-    def test_partial_coverage_is_shown(self) -> None:
+    def test_partial_coverage_omits_ratio_suffix(self) -> None:
         en, zh = _speed({
             "speed_output_tokens": 500,
             "speed_request_seconds": 10.0,
             "speed_requests": 9,
             "speed_total_requests": 10,
         })
-        assert en == "50 t/s (9/10)"
-        assert zh == "50 t/s (9/10)"
+        assert en == "50 token/s"
+        assert zh == "50 token/s"
 
-    def test_complete_coverage_adds_no_suffix(self) -> None:
-        en, _ = _speed({
+    def test_ttft_renders_before_speed(self) -> None:
+        en, zh = _speed({
+            "speed_output_tokens": 3070,
+            "speed_request_seconds": 10.0,
+            "speed_ttft_seconds": 21.9,
+            "speed_ttft_requests": 3,
+        })
+        assert en == "TTFT 7.3s · 307 token/s"
+        assert zh == "TTFT 7.3s · 307 token/s"
+
+    def test_ttft_renders_without_measurable_speed(self) -> None:
+        en, zh = _speed({
+            "speed_ttft_seconds": 3.6,
+            "speed_ttft_requests": 3,
+        })
+        assert en == "TTFT 1.2s"
+        assert zh == "TTFT 1.2s"
+
+    def test_standalone_ttft_field_and_no_duplication(self) -> None:
+        data = {
             "speed_output_tokens": 500,
             "speed_request_seconds": 10.0,
-            "speed_requests": 10,
-            "speed_total_requests": 10,
-        })
-        assert en == "50 t/s"
+            "speed_ttft_seconds": 3.0,
+            "speed_ttft_requests": 2,
+        }
+        assert _render_footer_field(
+            "ttft", data, is_error=False, is_aborted=False, show_label=True,
+        ) == ("TTFT 1.5s", "TTFT 1.5s")
+        result = _build_footer_elements(data, fields=[["ttft", "speed"]])
+        assert result[1]["content"] == "TTFT 1.5s · 50 token/s"
+
+    @pytest.mark.parametrize("bad", [None, "2", True, -1, 0, float("nan"), float("inf")])
+    def test_invalid_ttft_is_hidden(self, bad) -> None:
+        assert _render_footer_field(
+            "ttft",
+            {"speed_ttft_seconds": bad, "speed_ttft_requests": 2},
+            is_error=False, is_aborted=False, show_label=False,
+        ) == (None, None)
+        assert _render_footer_field(
+            "ttft",
+            {"speed_ttft_seconds": 2.0, "speed_ttft_requests": bad},
+            is_error=False, is_aborted=False, show_label=False,
+        ) == (None, None)
 
     def test_api_count_prefers_current_turn_count(self) -> None:
         data = {
@@ -941,7 +976,7 @@ class TestSpeedFooterField:
             fields=[["speed"]],
         )
         assert len(result) >= 2
-        assert "50 t/s" in result[1]["content"]
+        assert "50 token/s" in result[1]["content"]
 
     def test_unknown_field_still_skipped(self) -> None:
         """未知字段名被跳过，不因新增 speed 而改变."""
