@@ -4,6 +4,33 @@ This public changelog intentionally omits deployment topology, private service
 identifiers, production log excerpts, credentials, and environment-specific
 filesystem paths.
 
+## v1.82 (2026-12-20, personal fork)
+
+### Fixed — Responses API and tool-call decode speed measurement
+
+- Keep tool-call chunks alongside visible text after subtracting
+  `reasoning_tokens`, preventing reasoning responses with short preamble text
+  and tool calls from being misclassified as buffered bursts.
+- Support providers that buffer structured tool-call JSON arguments until
+  complete by checking chunk span across tool-bearing decode windows while
+  preserving 10%–90% burst detection for plain text streams.
+- Observe Responses API reasoning deltas (`response.reasoning_summary_text.delta`
+  and `response.reasoning_text.delta`) and `function_call` item announcements
+  (`response.output_item.added`) in decode timing. Subtract `reasoning_tokens`
+  when only tool-call output is visible alongside hidden reasoning.
+
+### Changed — minimum decode window
+
+- Lower the minimum measurable decode window from 0.5 seconds to 0.3 seconds so
+  faster models still report speed on shorter replies while keeping short
+  buffered bursts and 10,000 token/s outliers excluded.
+
+### Validation
+
+- All **2,753 tests** in the default suite passed. Regression tests cover the
+  0.3-second cutoff, Responses reasoning and tool-call chunks, hidden-reasoning
+  tool calls, and server-buffered tool-call JSON delivery.
+
 ## v1.81 (2026-12-19, personal fork)
 
 ### Fixed — first text and reasoning in Feishu cards

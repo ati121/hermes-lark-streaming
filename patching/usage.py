@@ -22,7 +22,7 @@ _stream_timing = shared_object(
     "speed.stream_timing", lambda: ContextVar("hls_stream_timing", default=None),
 )
 _observer_lock = shared_object("speed.observer_lock", Lock)
-_MIN_DECODE_SECONDS = 0.5
+_MIN_DECODE_SECONDS = 0.3
 _MAX_DECODE_TPS = 10000.0
 
 
@@ -141,6 +141,12 @@ def _chunk_sizes(chunk: Any) -> tuple[int, int, int]:
         tool += _text_size(_field(delta, "partial_json"))
     elif kind == "response.output_text.delta":
         text += _text_size(_field(chunk, "delta"))
+    elif kind in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
+        reasoning += _text_size(_field(chunk, "delta"))
+    elif kind == "response.output_item.added":
+        item = _field(chunk, "item")
+        if "function_call" in str(_field(item, "type") or ""):
+            tool += _text_size(_field(item, "name")) + _text_size(_field(item, "arguments"))
     elif kind == "response.function_call_arguments.delta":
         tool += _text_size(_field(chunk, "delta"))
     return text, reasoning, tool
@@ -219,6 +225,7 @@ class StreamTiming:
         reasoning = _count((usage or {}).get("reasoning_tokens")) or 0
         first_text = next((at for at, text, _, _ in self.events if text), None)
         first_reasoning = next((at for at, _, think, _ in self.events if think), None)
+        first_tool = next((at for at, _, _, tool in self.events if tool), None)
         start = self.first
         events = self.events
         if reasoning:
@@ -227,10 +234,15 @@ class StreamTiming:
                 return None, 0.0
             if first_text is not None:
                 output -= reasoning
-                start = first_text
-                events = [(at, text, 0, 0) for at, text, _, _ in self.events if text]
+                start = next(at for at, text, _, tool in self.events if text or tool)
+                events = [(at, text, 0, tool) for at, text, _, tool in self.events if text or tool]
             elif first_reasoning is not None:
                 start = first_reasoning
+                events = [event for event in self.events if event[0] >= start]
+            elif first_tool is not None:
+                output -= reasoning
+                start = first_tool
+                events = [(at, 0, 0, tool) for at, _, _, tool in self.events if tool]
             else:
                 self.last_skip_reason = "hidden_reasoning"
                 return None, 0.0
@@ -242,6 +254,9 @@ class StreamTiming:
             self.last_skip_reason = "short" if seconds < _MIN_DECODE_SECONDS else "max_tps"
             return None, 0.0
         # Magpie's 10%-90% content flow detects a buffered burst, not decode.
+        # Providers often buffer structured tool-call JSON until complete and flush
+        # the arguments at the end of decode, so tool-bearing windows verify that
+        # chunks span the decode window rather than requiring incremental JSON flow.
         size = sum(text + think + tool for _, text, think, tool in events)
         lower = upper = None
         consumed = 0
@@ -252,7 +267,10 @@ class StreamTiming:
             if upper is None and consumed >= size * 0.9:
                 upper = at
         flow = (upper - lower) / 0.8 if lower is not None and upper is not None else 0.0
-        if flow <= 0 or flow * 4 < seconds:
+        has_tool = any(tool for _, _, _, tool in events)
+        span = events[-1][0] - start if events else 0.0
+        effective_flow = max(flow, span) if has_tool else flow
+        if effective_flow <= 0 or effective_flow * 4 < seconds:
             self.last_skip_reason = "burst"
             return None, 0.0
         return output, seconds

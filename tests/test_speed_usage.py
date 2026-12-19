@@ -172,7 +172,7 @@ async def test_same_session_question_has_its_own_weighted_rate(make_agent, secon
         ))
         for index in range(12 if first_turn else 15):
             start = index * 20 + 1
-            seconds = 2 if first_turn else (0.49 if index == 0 else 9)
+            seconds = 2 if first_turn else (0.29 if index == 0 else 9)
             _call(agent, start, start + seconds)
         return {"final_response": "done"}
 
@@ -585,20 +585,20 @@ def test_unusable_request_clock_is_excluded_from_partial_average(seconds):
     assert _speed(totals.footer()) == "50 token/s"
 
 
-def test_half_second_counts_toward_weighted_speed_but_shorter_only_toward_ttft(make_agent):
+def test_min_window_counts_toward_weighted_speed_but_shorter_only_toward_ttft(make_agent):
     agent = make_agent(_chat_usage(output=100, reasoning=0, total=126))
     _maybe_wrap_callbacks(agent)
-    _call(agent, 5.0, 5.499, ttft=1.0)
-    _call(agent, 10.0, 10.5, ttft=2.0)
-    _call(agent, 15.0, 17.0, ttft=3.0)
+    _call(agent, 5.0, 5.299, ttft=1.0)
+    _call(agent, 10.0, 10.3, ttft=2.0)
+    _call(agent, 15.0, 16.7, ttft=3.0)
     footer = _speed_footer(_msg_ctx.get())
     assert footer["speed_requests"] == 2
     assert footer["speed_total_requests"] == 3
     assert footer["speed_output_tokens"] == 200
-    assert footer["speed_request_seconds"] == 2.5
+    assert footer["speed_request_seconds"] == pytest.approx(2.0)
     assert footer["speed_ttft_requests"] == 3
     assert footer["speed_ttft_seconds"] == 6.0
-    assert _speed(footer) == "TTFT 2.0s · 80 token/s"
+    assert _speed(footer) == "TTFT 2.0s · 100 token/s"
 
 
 def test_turn_average_ttft_includes_short_requests_and_formats_before_speed(make_agent):
