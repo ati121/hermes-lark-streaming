@@ -650,6 +650,40 @@ class TestDoubleWrapGuard:
     def teardown_method(self):
         _clear_msg_ctx()
 
+    def test_cached_agent_reinstalls_reasoning_without_double_delivery(self):
+        ctrl = _make_mock_ctrl()
+        with patch("hermes_lark_streaming.patching.hooks.get_controller", return_value=ctrl):
+            _set_msg_ctx("previous")
+            agent = FakeAgent()
+            _maybe_wrap_callbacks(agent)
+            stream = agent.stream_delta_callback
+            _set_msg_ctx("current")
+            agent.reasoning_callback = None
+            _maybe_wrap_callbacks(agent)
+            agent.reasoning_callback("first")
+            original = []
+            agent.reasoning_callback = original.append
+            _maybe_wrap_callbacks(agent)
+            _maybe_wrap_callbacks(agent)
+            agent.reasoning_callback("second")
+            assert stream is agent.stream_delta_callback
+            assert original == ["second"]
+            assert ctrl.on_reasoning.call_args_list == [
+                call(message_id="current", text="first"), call(message_id="current", text="second"),
+            ]
+
+    def test_new_hermes_preview_only_without_native_stream(self):
+        ctrl = _make_mock_ctrl()
+        with patch("hermes_lark_streaming.patching.hooks.get_controller", return_value=ctrl), \
+                patch.dict("sys.modules", {"agent.turn_response_intake": MagicMock()}):
+            _set_msg_ctx("current")
+            agent = FakeAgent()
+            _maybe_wrap_callbacks(agent)
+            for native in (False, True):
+                agent._native_reasoning_streamed = native
+                agent.tool_progress_callback("reasoning.available", "_thinking", "preview", None)
+            ctrl.on_reasoning.assert_called_once_with(message_id="current", text="preview", preview=True)
+
     def test_second_wrap_is_noop(self):
         """已经包装过的回调不应被二次包装."""
         mock_ctrl = _make_mock_ctrl()
@@ -767,6 +801,9 @@ class TestFullPipelineSimulation:
 
 class TestToolArgsForwarding:
     """tool.started 的第四个位置参数是 Hermes 的 display_args，要传给 on_tool_updated."""
+
+    def teardown_method(self):
+        _clear_msg_ctx()
 
     def test_tool_started_forwards_args_dict(self):
         mock_ctrl = _make_mock_ctrl()

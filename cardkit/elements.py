@@ -594,10 +594,11 @@ def _panel_title_el(
         zh_parts.append(zh_tools.format(len(tool_steps)))
 
     # The process-panel clock is intentionally tool/request time only. Reasoning
-    # is shown as content, not added to the request duration.
+    # is shown as content, not added to the request duration. Omit sub-second
+    # values so a freshly started long tool never sits on a misleading "0s".
     if total_elapsed_ms <= 0:
         total_elapsed_ms = tool_elapsed_ms if tool_steps else 0
-    if total_elapsed_ms > 0 and (has_reasoning or tool_steps):
+    if total_elapsed_ms >= 1000 and (has_reasoning or tool_steps):
         elapsed_str = _format_panel_elapsed(total_elapsed_ms)
         en_parts.append(elapsed_str)
         zh_parts.append(elapsed_str)

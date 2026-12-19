@@ -559,6 +559,41 @@ async def test_reasoning_button_cannot_race_pending_recovery(card_session):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("show", [True, False])
+async def test_completion_restores_only_this_card_and_toggles_after_seal(card_session, show):
+    from hermes_lark_streaming.patching.gateway import _fire_complete_hook
+
+    ctrl, session = card_session
+    ctrl._cfg._reload_cached = lambda: {"display": {"show_reasoning": show}}
+    session.state = STREAMING
+    result = {
+        "final_response": "**final answer**", "current_turn_user_idx": 2, "last_reasoning": "second step",
+        "messages": [
+            {"role": "user"}, {"role": "assistant", "reasoning": "old card"}, {"role": "user"},
+            {"role": "assistant", "reasoning": "first step", "tool_calls": [{}]}, {"role": "tool"},
+            {"role": "assistant", "reasoning_content": "second step"},
+        ],
+    }
+    with patch("hermes_lark_streaming.patching.hooks.get_controller", return_value=ctrl), \
+            patch.object(ctrl, "_complete_session"), patch.object(ctrl, "_schedule_linear_flush"):
+        ctrl.on_reasoning(message_id=session.message_id, text="second", preview=True)
+        live = json.dumps(ctrl._build_interactive_linear_card(session))
+        assert ("rsn_body" in live) == show
+        assert _fire_complete_hook({"message_id": session.message_id}, result)
+    await ctrl._do_linear_complete_with_fallback(session)
+    sealed = json.dumps(ctrl._client.update_card.await_args.args[1])
+    assert ("rsn_toggle" in sealed) == show
+    assert "rsn_body" not in sealed and "final answer" in sealed
+    if show:
+        await ctrl.on_reasoning_toggle(card_msg_id=session.card_msg_id, expanded=True)
+        opened = json.dumps(ctrl._client.update_card.await_args.args[1])
+        assert opened.count("first step") == opened.count("second step") == 1
+        assert "old card" not in opened and "final answer" in opened
+    else:
+        assert not ctrl._rsn_map().get(session.card_msg_id, {}).get("full")
+
+
+@pytest.mark.asyncio
 async def test_static_fallback_buttons_target_the_replacement_reply(card_session):
     ctrl, session = card_session
     ctrl._cfg._reload_cached = lambda: {"display": {"platforms": {"feishu": {"show_reasoning": True}}}}

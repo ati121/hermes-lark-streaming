@@ -772,6 +772,99 @@ class TestPanelHeaderFallback:
 
         assert "46m 50s" in header["title"]["i18n_content"]["zh_cn"]
 
+    def test_panel_omits_subsecond_zero_elapsed(self) -> None:
+        header = build_panel_header(
+            reasoning_rounds=[],
+            tool_steps=[{"name": "terminal"}],
+            tool_elapsed_ms=150,
+        )
+        title = header["title"]["i18n_content"]["zh_cn"]
+        assert "0s" not in title
+        assert "1 个工具" in title
+
+    def test_panel_shows_elapsed_once_one_second_passes(self) -> None:
+        header = build_panel_header(
+            reasoning_rounds=[],
+            tool_steps=[{"name": "terminal"}],
+            tool_elapsed_ms=1000,
+        )
+        assert "1s" in header["title"]["i18n_content"]["zh_cn"]
+
+
+class TestLongRunningToolHeartbeat:
+    """Low-frequency panel clock refresh while a tool stays running."""
+
+    def test_heartbeat_arms_ticks_respects_cooldown_and_cancels(self, monkeypatch) -> None:
+        import time as _time
+        from unittest.mock import patch
+
+        from hermes_lark_streaming.controller import CardSession, StreamCardController
+        from hermes_lark_streaming.controller import linear_mixin
+        from hermes_lark_streaming.controller.mixin import STREAMING
+        from hermes_lark_streaming.state.linear import UnifiedLinearState
+
+        async def scenario() -> None:
+            loop = asyncio.get_running_loop()
+            monkeypatch.setattr(linear_mixin, "_TOOL_HEARTBEAT_INTERVAL_SEC", 0.02)
+
+            ctrl = StreamCardController()
+            ctrl._cfg._raw = {
+                "hermes_lark_streaming": {"enabled": True},
+                "feishu": {"app_id": "app", "app_secret": "secret"},
+            }
+            ctrl._initialized = True
+            session = CardSession("msg_hb_1", "chat_1", loop)
+            session.linear = True
+            session.interactive_mode = True
+            session.unified_state = UnifiedLinearState()
+            session.state = STREAMING
+            session.card_id = "im:card_hb"
+            session.card_msg_id = "card_hb"
+            session.flush.set_card_message_ready(True)
+            ctrl._sess_put(session.message_id, session)
+
+            try:
+                with patch.object(ctrl, "_schedule_linear_flush") as schedule_flush:
+                    ctrl.on_tool_update(
+                        message_id=session.message_id,
+                        tool_name="terminal",
+                        status="running",
+                        detail="python3 long.py",
+                    )
+                    assert session._tool_heartbeat_handle is not None
+                    assert schedule_flush.call_count == 1
+
+                    # Pretend 15s elapsed and reset dirty flag as if initial flush succeeded.
+                    session.unified_state.panel_dirty = False
+                    session.tool_use._session.started_at = _time.time() - 15.0
+
+                    await asyncio.sleep(0.035)
+                    assert session.unified_state.panel_dirty is True
+                    assert schedule_flush.call_count >= 2
+                    assert session._tool_heartbeat_handle is not None
+
+                    # Active rate-limit cooldown must pause heartbeat flushes.
+                    schedule_flush.reset_mock()
+                    session.unified_state.panel_dirty = False
+                    session.flush.set_cooldown(10.0)
+                    await asyncio.sleep(0.035)
+                    assert session.unified_state.panel_dirty is False
+                    assert schedule_flush.call_count == 0
+                    assert session._tool_heartbeat_handle is not None
+
+                    # Ending the tool cancels the heartbeat cleanly.
+                    ctrl.on_tool_update(
+                        message_id=session.message_id,
+                        tool_name="terminal",
+                        status="completed",
+                        detail="done",
+                    )
+                    assert session._tool_heartbeat_handle is None
+            finally:
+                ctrl._sess_clear()
+
+        asyncio.run(scenario())
+
 
 def _make_session(**kwargs):
     session = MagicMock()

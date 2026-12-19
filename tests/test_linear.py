@@ -10,6 +10,39 @@ from hermes_lark_streaming.state import linear as linear_module
 from hermes_lark_streaming.state.linear import UnifiedLinearState, ReasoningRound
 
 
+def test_reconcile_missing_rounds_around_live_tool_steps():
+    state = UnifiedLinearState()
+    state.on_tool_event()
+    state.on_reasoning_preview("par")
+    state.on_reasoning_delta("part")
+    state.on_tool_event()
+    sections = [(0, "first"), (1, "partial"), (2, "last")]
+    state.reconcile_reasoning(sections)
+    state.reconcile_reasoning(sections)
+    state.reconcile_reasoning([(-1, "last")])
+    assert [r.text for r in state.reasoning_rounds] == ["first", "partial", "last"]
+    assert state.panel_events == [
+        ("reasoning", 0), ("tool", 0), ("reasoning", 1), ("tool", 1), ("reasoning", 2),
+    ]
+
+
+def test_turn_boundary_and_last_reasoning_fallback():
+    from hermes_lark_streaming.patching.gateway import _turn_reasoning
+
+    rows = [{"role": "user"}, {"role": "assistant", "reasoning": "previous"}]
+    assert not _turn_reasoning({"messages": rows})
+    assert not _turn_reasoning({"messages": rows, "_compressed": True, "history_offset": 0})
+    assert not _turn_reasoning({"messages": rows, "history_offset": 0, "current_turn_user_idx": -1})
+    rows.append({"role": "user"})
+    data = {"messages": rows, "history_offset": 0, "last_reasoning": "current"}
+    assert _turn_reasoning(data) == [(-1, "current")]
+    for flag in ("failed", "interrupted", "partial", "response_reused"):
+        assert not _turn_reasoning({**data, flag: True})
+    state = UnifiedLinearState()
+    state.reconcile_reasoning(_turn_reasoning(data))
+    assert [r.text for r in state.reasoning_rounds] == ["current"]
+
+
 class TestReasoningRoundDefaults:
     def test_all_defaults(self) -> None:
         round_ = ReasoningRound(index=1)

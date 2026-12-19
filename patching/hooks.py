@@ -102,6 +102,7 @@ def on_message_completed(
     ctrl: Any,
     message_id: str,
     answer: str = "",
+    turn_reasoning: list[tuple[int, str]] | None = None,
     duration: float = 0.0,
     model: str = "",
     tokens: dict[str, Any] | None = None,
@@ -120,6 +121,7 @@ def on_message_completed(
         ctrl.on_completed(
             message_id=message_id,
             answer=answer,
+            **({"turn_reasoning": turn_reasoning} if turn_reasoning else {}),
             duration=duration,
             model=model,
             tokens=tokens,
@@ -217,9 +219,9 @@ def on_model_activity(
     return True
 
 @_safe_hook(default_return=False, log_level="debug")
-def on_reasoning_delta(*, ctrl: Any, message_id: str, text: str) -> bool:
+def on_reasoning_delta(*, ctrl: Any, message_id: str, text: str, preview: bool = False) -> bool:
     """[注入点 6] reasoning_callback — native model reasoning delta."""
-    ctrl.on_reasoning(message_id=message_id, text=text)
+    ctrl.on_reasoning(message_id=message_id, text=text, **({"preview": True} if preview else {}))
     return True
 
 @_safe_hook(default_return=False, log_level="debug")

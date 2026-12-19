@@ -43,6 +43,38 @@ async def live_card(request):
     ctrl._sess_clear()
 
 
+@pytest.mark.parametrize("kind", ["reasoning", "answer"])
+async def test_first_text_beats_processing_spinner(live_card, kind):
+    ctrl, session = live_card
+    session.unified_state = UnifiedLinearState()
+    ctrl._cfg._reload_cached = lambda: {"display": {"show_reasoning": True}}
+    ctrl.on_model_activity(message_id=session.message_id, source="stream.first_chunk")
+    await asyncio.sleep(0.004)
+    assert not ctrl._client.update_card.await_count
+    receive = ctrl.on_reasoning if kind == "reasoning" else ctrl.on_answer
+    receive(message_id=session.message_id, text="first visible words")
+    await asyncio.gather(*tuple(ctrl._pending_tasks))
+    ctrl._client.update_card.assert_awaited_once()
+    assert "first visible words" in json.dumps(ctrl._client.update_card.await_args.args[1])
+    assert session.flush.cooldown_until > time.monotonic()
+
+
+@pytest.mark.parametrize("closed", [False, True])
+async def test_processing_fallback_only_for_still_waiting_card(live_card, closed):
+    ctrl, session = live_card
+    session.unified_state = UnifiedLinearState()
+    ctrl.on_model_activity(message_id=session.message_id, source="stream.first_chunk")
+    if closed:
+        session.state = COMPLETING
+    await asyncio.gather(*tuple(ctrl._pending_tasks))
+    if closed:
+        ctrl._client.update_card.assert_not_awaited()
+    else:
+        ctrl._client.update_card.assert_awaited_once()
+        assert "模型处理中" in json.dumps(ctrl._client.update_card.await_args.args[1], ensure_ascii=False)
+        assert not session._first_flush_done
+
+
 async def test_unchanged_render_is_deduplicated_after_ack(live_card):
     ctrl, session = live_card
     state = session.unified_state

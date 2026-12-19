@@ -23,6 +23,7 @@ class UnifiedLinearState:
         "reasoning_rounds",
         "reasoning_expanded",
         "_current_reasoning",
+        "_preview_only",
         "_reasoning_start",
         "tool_steps_dirty",
         "panel_view",
@@ -43,6 +44,7 @@ class UnifiedLinearState:
         # 是否被用户点开（默认否：生成中自动显示 2 行，正文输出后自动隐藏）
         self.reasoning_expanded: bool = False
         self._current_reasoning: str = ""
+        self._preview_only = False
         self._reasoning_start: float = 0.0
 
         # Tool tracking — navigation stays local to this card, never the agent turn.
@@ -67,16 +69,29 @@ class UnifiedLinearState:
         self._panel_events: list[tuple[str, int]] = []
         self._tool_count: int = 0
 
+    def on_reasoning_preview(self, text: str) -> None:
+        """Hermes sends this once after a response without native deltas."""
+        if self._current_reasoning or not text.strip():
+            return
+        if self._panel_events and self._panel_events[-1][0] == "reasoning":
+            if self.reasoning_rounds[-1].text.strip().startswith(text.strip()):
+                return
+        self.on_reasoning_delta(text)
+        self._preview_only = True
+
     def on_reasoning_delta(self, text: str) -> None:
         """Reasoning text increment. Starts a new round if not already in one."""
         import logging as _logging
         _diag_logger = _logging.getLogger("hermes_lark_streaming")
         _diag_logger.debug(
-            "HLS: on_reasoning_delta text=%r current_len=%d rounds=%d",
-            text[:40] if text else "",
+            "HLS: on_reasoning_delta chars=%d current_len=%d rounds=%d",
+            len(text),
             len(self._current_reasoning),
             len(self.reasoning_rounds),
         )
+        if self._preview_only:
+            self._current_reasoning = ""
+            self._preview_only = False
         # v1.3.0 bug fix: the previous implementation compared only the first
         # The correct check is the FULL prefix: if ``text`` starts with the
         if (
@@ -133,7 +148,61 @@ class UnifiedLinearState:
         self.reasoning_rounds.append(round_)
         self._panel_events.append(("reasoning", len(self.reasoning_rounds) - 1))
         self._current_reasoning = ""
+        self._preview_only = False
         self._reasoning_start = 0.0
+
+    def reconcile_reasoning(self, sections: list[tuple[int, str]]) -> None:
+        """Restore missing rounds before sealing, retaining live timing and tool order."""
+        self._finalize_current_reasoning()
+        rounds = self.reasoning_rounds
+        if sections[0][0] < 0:
+            # last_reasoning has no position. Don't append a second rendering
+            # of an already streamed round or overwrite a longer live version.
+            text = sections[0][1]
+            if rounds:
+                if text.startswith(rounds[-1].text.strip()) and len(text) > len(rounds[-1].text.strip()):
+                    rounds[-1].text = text
+                    self.panel_dirty = True
+                return
+            sections = [(self._tool_count, text)]
+
+        # Align the live rounds with the authoritative sequence. Extra live
+        # rounds (e.g. retries) must never be erased by an incomplete result.
+        merged = []
+        live = 0
+        changed = False
+        for _, text in sections:
+            previous = rounds[live] if live < len(rounds) else None
+            seen = previous.text.strip() if previous else ""
+            if previous and (text.startswith(seen) or seen.startswith(text)):
+                live += 1
+                if len(seen) >= len(text):
+                    merged.append(previous)
+                    continue
+            else:
+                previous = None
+            restored = ReasoningRound(len(merged) + 1, text)
+            restored.finalized = True
+            if previous:
+                restored.start_time = previous.start_time
+                restored.elapsed_ms = previous.elapsed_ms
+            merged.append(restored)
+            changed = True
+        if not changed or live < len(rounds):
+            return
+
+        events = []
+        tool = 0
+        for index, (preceding, _) in enumerate(sections):
+            while tool < min(preceding, self._tool_count):
+                events.append(("tool", tool))
+                tool += 1
+            merged[index].index = index + 1
+            events.append(("reasoning", index))
+        events.extend(("tool", i) for i in range(tool, self._tool_count))
+        self.reasoning_rounds = merged
+        self._panel_events = events
+        self.panel_visible = self.panel_dirty = True
 
     def finalize(self) -> None:
         """Finalize any in-progress reasoning (called at message completion)."""

@@ -303,8 +303,10 @@ def _restore_answer_flush_snapshot(
 # NOTE: This is the *server-side flush interval* (how often we send
 _ANSWER_FAST_STREAM_MS = 0.150  # answer-only 节流间隔（150ms，v1.2.1 从 70ms 上调）
 _INTERACTIVE_INTERVAL_SEC = 2.0
+_FIRST_STATUS_GRACE_SEC = 0.150
 _INTERACTIVE_COOLDOWN_SEC = 12.0
 _INTERACTIVE_RECOVERY_DELAYS = (20.0, 30.0, 60.0)
+_TOOL_HEARTBEAT_INTERVAL_SEC = 15.0
 
 # Spinner-row emoji for non-tool phases. Tools bring their own (see
 # ``_tool_emoji``); keeping an emoji in every active phase prevents the text
@@ -678,7 +680,9 @@ class UnifiedControllerMixin:
             ):
                 status_only = session._pending_flush and not session.unified_state.has_dirty
                 session._pending_flush = False
-                if status_only:
+                if status_only and session.interactive_mode:
+                    self._schedule_linear_flush(session, force=True)
+                elif status_only:
                     # A reasoning-status update is not the first visible answer;
                     # keep the immediate-answer flush available for later.
                     self._fire_and_forget(
@@ -718,6 +722,17 @@ class UnifiedControllerMixin:
                     _logger.debug("guard.terminate failed in create path", exc_info=True)
             self._fail_creation(session, "_do_create_linear_card", set_card_ready=True)
 
+    async def _flush_initial_status_if_still_waiting(self, session: CardSession) -> None:
+        # A Responses lifecycle event often leads the first text by only a few
+        # milliseconds. Sending a spinner now would put the text on IM cooldown.
+        await asyncio.sleep(_FIRST_STATUS_GRACE_SEC)
+        with session._stream_lock:
+            if (session._disposed or not session.accepts_stream_updates
+                    or session._response_phase != "responding" or session._first_flush_done
+                    or self._sess_get(session.message_id) is not session):
+                return
+        await session.flush.flush_now(lambda: self._do_unified_flush(session))
+
     def _schedule_linear_flush(self, session: CardSession, *, force: bool = False) -> None:
         """Schedule a unified panel flush for the given session."""
         if not session.should_proceed("_schedule_linear_flush"):
@@ -744,6 +759,10 @@ class UnifiedControllerMixin:
 
         if session.interactive_mode:
             session.flush.set_throttle(max(self._cfg.flush_interval_sec, _INTERACTIVE_INTERVAL_SEC))
+            if (force and not state.has_dirty and not session._first_flush_done
+                    and session._response_phase == "responding"):
+                self._fire_and_forget(self._flush_initial_status_if_still_waiting(session), session._loop)
+                return
             if session.flush.cooldown_until > _time.monotonic():
                 session.flush.schedule_update(lambda: self._do_unified_flush(session))
                 return
@@ -787,6 +806,79 @@ class UnifiedControllerMixin:
             session.flush.set_throttle(self._cfg.flush_interval_sec)
 
         session.flush.schedule_update(lambda: self._do_unified_flush(session))
+
+    def _sync_tool_heartbeat(self, session: CardSession) -> None:
+        """Keep a low-frequency panel clock refresh alive only while a tool runs."""
+        cancel = getattr(session, "cancel_tool_heartbeat", None)
+        if not callable(cancel):
+            return
+        if not (session.accepts_stream_updates and session.tool_use.has_running_tool):
+            cancel()
+            return
+        loop = getattr(session, "_loop", None)
+        if loop is None or loop.is_closed():
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            self._ensure_tool_heartbeat_on_loop(session)
+        else:
+            try:
+                loop.call_soon_threadsafe(self._ensure_tool_heartbeat_on_loop, session)
+            except RuntimeError:
+                pass
+
+    def _ensure_tool_heartbeat_on_loop(self, session: CardSession) -> None:
+        if (
+            getattr(session, "_disposed", False)
+            or not session.accepts_stream_updates
+            or not session.tool_use.has_running_tool
+            or getattr(session, "_tool_heartbeat_handle", None) is not None
+        ):
+            return
+        self._arm_tool_heartbeat_on_loop(session)
+
+    def _arm_tool_heartbeat_on_loop(self, session: CardSession) -> None:
+        loop = getattr(session, "_loop", None)
+        if loop is None or loop.is_closed():
+            return
+        if not session.interactive_mode and (
+            getattr(session, "_streaming_closed", False)
+            or getattr(session, "_native_requires_replace", False)
+        ):
+            return
+        session._tool_heartbeat_handle = loop.call_later(
+            _TOOL_HEARTBEAT_INTERVAL_SEC,
+            self._on_tool_heartbeat_tick,
+            session,
+        )
+
+    def _on_tool_heartbeat_tick(self, session: CardSession) -> None:
+        session._tool_heartbeat_handle = None
+        with session._stream_lock:
+            state = session.unified_state
+            if (
+                getattr(session, "_disposed", False)
+                or not session.accepts_stream_updates
+                or session.guard.should_skip("tool_heartbeat")
+                or not session.tool_use.has_running_tool
+                or state is None
+            ):
+                return
+            if not session.interactive_mode and (
+                getattr(session, "_streaming_closed", False)
+                or getattr(session, "_native_requires_replace", False)
+            ):
+                return
+            if session.flush.cooldown_until > _time.monotonic():
+                self._arm_tool_heartbeat_on_loop(session)
+                return
+            if state.panel_visible and session.tool_use.elapsed_ms >= 1000:
+                state.panel_dirty = True
+                self._schedule_linear_flush(session)
+            self._arm_tool_heartbeat_on_loop(session)
 
     async def _do_unified_flush(self, session: CardSession) -> None:
         """Unified panel flush — max 2 API calls per flush cycle."""
@@ -1928,6 +2020,9 @@ class UnifiedControllerMixin:
 
     async def _do_linear_complete(self, session: CardSession) -> bool:
         """Complete the card with the unified panel architecture."""
+        cancel = getattr(session, "cancel_tool_heartbeat", None)
+        if callable(cancel):
+            cancel()
         if session.guard.should_skip("_do_linear_complete"):
             return False
 

@@ -4,6 +4,31 @@ This public changelog intentionally omits deployment topology, private service
 identifiers, production log excerpts, credentials, and environment-specific
 filesystem paths.
 
+## v1.81 (2026-12-19, personal fork)
+
+### Fixed — first text and reasoning in Feishu cards
+
+- Give the first reasoning or answer text priority on interactive cards. Hold
+  the initial processing indicator for up to 150 ms so it does not use the
+  first update just before text arrives. Keep the normal update limits.
+- Restore missing callbacks independently when Hermes reuses an agent. Accept
+  reasoning-only previews from compatible Hermes versions and reconcile missing
+  or partial reasoning at completion using the current turn's results.
+- Preserve the live two-line preview and the expandable reasoning section on
+  completed cards when reasoning display is enabled.
+
+### Changed — tool labels and elapsed time
+
+- Show both a preparatory file operation and the main task in recognized
+  sequential shell commands. Keep the main task's icon.
+- Hide sub-second durations in the process panel title. Refresh the elapsed
+  time every 15 seconds while a tool runs, subject to Feishu rate limits.
+
+### Validation
+
+- All **2,742 tests** in the default suite passed. Regression tests cover
+  first-text priority, reasoning recovery, tool labels and timer cleanup.
+
 ## v1.80 (2026-12-18, personal fork)
 
 ### Added — time to first token in the card footer

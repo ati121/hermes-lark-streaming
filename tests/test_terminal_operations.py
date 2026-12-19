@@ -134,3 +134,92 @@ def test_terminal_operations(command, zh):
     en, actual = _tool_display_names("terminal", command)
     assert actual == zh
     assert en != "Terminal"
+
+
+@pytest.mark.parametrize(("command", "en", "zh", "emoji", "brand"), [
+    (
+        'rm -f "/AI/out/old.png" && cd /tmp && python3 /tmp/comfy_krea_ref.py --seed 1 "new.png"',
+        "Remove file → Python · comfy_krea_ref.py",
+        "删除文件 → Python · comfy_krea_ref.py",
+        "🐍",
+        None,
+    ),
+    (
+        "rm -f a.png && rm -f b.jpg && python3 /tmp/comfy_krea_ref.py out.png",
+        "Remove file → Python · comfy_krea_ref.py",
+        "删除文件 → Python · comfy_krea_ref.py",
+        "🐍",
+        None,
+    ),
+    (
+        "mkdir -p /tmp/out && curl -s https://example.com/health",
+        "Create directory → HTTP request",
+        "创建目录 → HTTP 请求",
+        "🌐",
+        None,
+    ),
+    (
+        "rm -f out.tar.gz && tar -czf out.tar.gz src",
+        "Remove file → Create archive · out.tar.gz",
+        "删除文件 → 打包压缩 · out.tar.gz",
+        "📦",
+        None,
+    ),
+    (
+        "rm -f tmp.json && gh pr list",
+        "Remove file → GitHub",
+        "删除文件 → GitHub",
+        "🐙",
+        "github",
+    ),
+    (
+        "rm -f old.png && python3 - <<'EOF'\nprint(1)\nEOF",
+        "Remove file → Python · Inline script",
+        "删除文件 → Python · 内联脚本",
+        "🐍",
+        None,
+    ),
+    (
+        "rm -f old.png && python3 /tmp/comfy_krea_ref.py out.png 2>&1 | tail -5",
+        "Remove file → Python · comfy_krea_ref.py",
+        "删除文件 → Python · comfy_krea_ref.py",
+        "🐍",
+        None,
+    ),
+])
+def test_prep_file_op_chained_with_workload_keeps_both(command, en, zh, emoji, brand):
+    assert _tool_display_names("terminal", command) == (en, zh)
+    assert _tool_emoji("terminal", command) == emoji
+    assert _tool_brand("terminal", command) == brand
+
+
+def test_grouped_cleanup_preview_shows_following_script():
+    args = {"command": "rm old.png && cd /tmp && python3 render.py"}
+    assert _tool_display_names("terminal", "rm old.png + 2 commands", args)[1] == "删除文件 → Python · render.py"
+
+
+def test_prep_file_op_chained_with_workload_detail_and_full_command():
+    command = 'rm -f "/AI/out/old.png" && cd /tmp && python3 /tmp/comfy_krea_ref.py --seed 1 "new.png"'
+    tracker = ToolUseTracker()
+    tracker.record_start("terminal", command[:40], args={"command": command})
+    assert tracker.status_tool_names == (
+        "Remove file → Python · comfy_krea_ref.py",
+        "删除文件 → Python · comfy_krea_ref.py",
+    )
+    assert tracker.status_tool_emoji == "🐍"
+    step = tracker.build_display_steps()[0]
+    assert step["detail"] == '--seed 1 "new.png"'
+    assert step["full_detail"] == command
+
+
+@pytest.mark.parametrize(("command", "zh"), [
+    ("rm -f a.png || python3 fallback.py", "删除文件 · a.png"),
+    ("rm -f a.png && rm -f b.jpg", "删除文件 · a.png"),
+    ("rm -f a.png && ls -la /tmp", "删除文件 · a.png"),
+    ("rm -f a.png && pwd", "删除文件 · a.png"),
+    ("rm -f a.png && echo done", "删除文件 · a.png"),
+    ("rm --help && python3 foo.py", "rm · 查看帮助"),
+    ("ls -la /opt/docker && pwd", "浏览目录 · docker"),
+])
+def test_non_substantive_or_fallback_followups_keep_first_label(command, zh):
+    assert _tool_display_names("terminal", command)[1] == zh

@@ -24,6 +24,39 @@ from .usage import _speed_footer, _totals_for_context
 
 # ── GatewayRunner method wrappers ──────────────────────────────────
 
+def _turn_reasoning(result: dict) -> list[tuple[int, str]]:
+    """Current turn only: (preceding tool calls, display text). Never replay history."""
+    if (result.get("failed") or result.get("partial") or result.get("interrupted")
+            or result.get("response_reused") or result.get("completed") is False):
+        return []
+    messages = result.get("messages")
+    start = result.get("current_turn_user_idx")
+    if "current_turn_user_idx" not in result and not (result.get("_compressed") or result.get("compacted_in_place")):
+        start = result.get("history_offset")
+    sections = []
+    if (isinstance(messages, list) and type(start) is int and 0 <= start < len(messages)
+            and isinstance(messages[start], dict) and messages[start].get("role") == "user"):
+        tools = 0
+        for message in messages[start + 1:]:
+            if not isinstance(message, dict) or message.get("role") == "user":
+                sections.clear()  # ambiguous or stale boundary
+                break
+            if message.get("role") != "assistant":
+                continue
+            for field in ("reasoning", "reasoning_content"):
+                value = message.get(field)
+                if isinstance(value, str) and value.strip():
+                    sections.append((tools, value.strip()))
+                    break
+            calls = message.get("tool_calls")
+            if isinstance(calls, list):
+                tools += len(calls)
+    if sections:
+        return sections
+    last = result.get("last_reasoning")
+    return [(-1, last.strip())] if isinstance(last, str) and last.strip() else []
+
+
 def _fire_complete_hook(
     ctx: dict,
     result: dict | None,
@@ -80,6 +113,7 @@ def _fire_complete_hook(
     return bool(on_message_completed(
         message_id=mid,
         answer=r.get("final_response", ""),
+        turn_reasoning=_turn_reasoning(r) if not ctx.get("standalone") and not aborted else [],
         duration=elapsed,
         model=r.get("model", ""),
         tokens={

@@ -55,6 +55,7 @@ class CardSession:
         "_streaming_closed_logged",
         "_streamed_answer",
         "_stream_lock",
+        "_tool_heartbeat_handle",
         "_was_aborted",
         "anchor_id",
         "card_created_at",
@@ -172,6 +173,7 @@ class CardSession:
         # seal boundary atomic: events accepted before it are included, events
         # arriving after it cannot mutate a completed session.
         self._stream_lock = RLock()
+        self._tool_heartbeat_handle: asyncio.TimerHandle | None = None
         self._card_ready: asyncio.Event = asyncio.Event()
         self._is_continuation: bool = False
         self._continuation_reactivation_count: int = 0
@@ -208,8 +210,33 @@ class CardSession:
         """Usage::"""
         return epoch != self.create_epoch
 
+    def _cancel_tool_heartbeat_on_loop(self) -> None:
+        handle = self._tool_heartbeat_handle
+        if handle is not None:
+            self._tool_heartbeat_handle = None
+            handle.cancel()
+
+    def cancel_tool_heartbeat(self) -> None:
+        """Cancel any pending long-running tool elapsed-time heartbeat."""
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is loop:
+                self._cancel_tool_heartbeat_on_loop()
+                return
+            try:
+                loop.call_soon_threadsafe(self._cancel_tool_heartbeat_on_loop)
+                return
+            except RuntimeError:
+                pass
+        self._cancel_tool_heartbeat_on_loop()
+
     def enter_terminal(self, reason: str, source: str = "") -> None:
         """Record why the session ended and invalidate in-flight callbacks."""
+        self.cancel_tool_heartbeat()
         if self.terminal_reason:
             return  # Already recorded — keep the first reason
         self.terminal_reason = reason

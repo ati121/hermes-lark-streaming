@@ -128,6 +128,7 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
         if not isinstance(session, CardSession):
             return
         session._disposed = True
+        session.cancel_tool_heartbeat()
         session.fallback_card = None
         session.continuation_cards.clear()
         session._streamed_answer = None
@@ -974,7 +975,7 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
                 )
             self._schedule_linear_flush(session, force=True)
 
-    def on_reasoning(self, *, message_id: str, text: str) -> None:
+    def on_reasoning(self, *, message_id: str, text: str, preview: bool = False) -> None:
         """Native model reasoning delta (incremental append)."""
         if not self.enabled:
             return
@@ -1003,7 +1004,10 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
                         (message_id or "?")[:12],
                     )
                 else:
-                    session.unified_state.on_reasoning_delta(text)
+                    if preview:
+                        session.unified_state.on_reasoning_preview(text)
+                    else:
+                        session.unified_state.on_reasoning_delta(text)
             self._schedule_linear_flush(session, force=phase_changed)
 
     # ── 老大 2026-09-20: 思考块快照（会话封口被回收后，按钮仍要能用）──
@@ -1321,6 +1325,7 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
                 _logger.warning("HLS: on_tool_update but unified_state is None, skipping msg=%s", (message_id or "?")[:12])
                 return
             session.unified_state.on_tool_event(is_new_tool=is_new_tool)
+            self._sync_tool_heartbeat(session)
             self._schedule_linear_flush(session)
 
     def on_answer(self, *, message_id: str, text: str) -> None:
@@ -1563,6 +1568,7 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
         *,
         message_id: str | None,
         answer: str = "",
+        turn_reasoning: list[tuple[int, str]] | None = None,
         duration: float = 0.0,
         model: str = "",
         tokens: dict | None = None,
@@ -1690,6 +1696,15 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
                                 _existing_len, len(_merged), (message_id or "?")[:12],
                             )
 
+            state = session.unified_state
+            if state is not None and turn_reasoning and not aborted and not error_message and self._cfg.show_reasoning:
+                before = state.total_reasoning_count
+                state.reconcile_reasoning(turn_reasoning)
+                _logger.info(
+                    "HLS: reasoning trace=%s live_rounds=%d returned=%d final_rounds=%d chars=%d",
+                    session.card_trace_id, before, len(turn_reasoning), state.total_reasoning_count,
+                    sum(len(r.text) for r in state.reasoning_rounds),
+                )
             session.state = COMPLETING
 
         # ── 保存错误/中断消息 ──
@@ -1823,6 +1838,9 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
 
     def _release_session_data(self, session: CardSession) -> None:
         """完成后释放重数据，仅保留最小元数据供 TTL 追踪."""
+        cancel = getattr(session, "cancel_tool_heartbeat", None)
+        if callable(cancel):
+            cancel()
         session.unified_state = None
         session._streamed_answer = None
         session._interactive_last_ack = None

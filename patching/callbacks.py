@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from typing import Any
 
 from . import (
@@ -262,41 +263,25 @@ def _maybe_wrap_callbacks(agent) -> None:
 
     _current_stream = getattr(agent, "stream_delta_callback", None)
     _current_interim = getattr(agent, "interim_assistant_callback", None)
-    _any_wrapped = (
-        (_current_stream and getattr(_current_stream, "_hls_wrapper", False))
-        or (_current_interim and getattr(_current_interim, "_hls_wrapper", False))
-    )
-    if _any_wrapped:
-        # ── Late-arriving reasoning_callback fix ──
-        _late_reasoning = getattr(agent, "reasoning_callback", None)
-        if _late_reasoning and not getattr(_late_reasoning, "_hls_wrapper", False):
-            _orig_late = _late_reasoning
+    # Gateway may reset only some callbacks on a cached agent. Preserve the
+    # stream/interim pair's dedup state even when only one side was replaced.
+    def wrapped(cb):
+        return getattr(cb, "_hls_wrapper", False) is True
 
-            def _late_reasoning_wrapper(text, *args, **kwargs):
-                _eid = _resolve_eid(eid, agent)
-                try:
-                    from .hooks import on_reasoning_delta
-                    if text and _eid:
-                        on_reasoning_delta(message_id=_eid, text=text)
-                except Exception:
-                    _logger.debug("HLS: suppressed exception", exc_info=True)
-                # again with a stale eid, duplicating reasoning text.
-                if not getattr(_orig_late, "_hls_wrapper", False):
-                    return _orig_late(text, *args, **kwargs)
-
-            agent.reasoning_callback = _late_reasoning_wrapper
-            setattr(agent.reasoning_callback, "_hls_wrapper", True)
-        return
-
-    # v1.3.2 fix (P3-02): _stream_consumed_len is cleaned up when the thinking
-    _stream_consumed_len: dict[str, int] = {}
+    _stream_consumed_len: dict[str, int] = next((
+        cb._hls_consumed for cb in (_current_stream, _current_interim)
+        if wrapped(cb) and isinstance(getattr(cb, "_hls_consumed", None), dict)
+    ), {})
+    for old_id in list(_stream_consumed_len):
+        if old_id != eid:
+            _stream_consumed_len.pop(old_id, None)
 
     def _cleanup_consumed_len(_eid: str) -> None:
         """Remove consumed-length tracking for a completed message."""
         _stream_consumed_len.pop(_eid, None)
 
-    if getattr(agent, "stream_delta_callback", None):
-        _orig_stream = agent.stream_delta_callback
+    if _current_stream and not wrapped(_current_stream):
+        _orig_stream = _current_stream
 
         def _answer_wrapper(text, *args, **kwargs):
             _eid = _resolve_eid(eid, agent)
@@ -315,7 +300,7 @@ def _maybe_wrap_callbacks(agent) -> None:
 
         agent.stream_delta_callback = _answer_wrapper
         _logger.debug("HLS: _maybe_wrap_callbacks stream_delta_callback wrapped")
-    else:
+    elif not _current_stream:
         # Fix: Create our own stream_delta_callback that routes answer tokens to
         def _answer_wrapper_synthetic(text, *args, **kwargs):
             # Handle None — stream boundary signal from conversation_loop
@@ -338,8 +323,8 @@ def _maybe_wrap_callbacks(agent) -> None:
         agent.stream_delta_callback = _answer_wrapper_synthetic
         setattr(agent.stream_delta_callback, "_hls_wrapper", True)
 
-    if getattr(agent, "interim_assistant_callback", None):
-        _orig_interim = agent.interim_assistant_callback
+    if _current_interim and not wrapped(_current_interim):
+        _orig_interim = _current_interim
 
         def _thinking_wrapper(text, *args, **kwargs):
             _eid = _resolve_eid(eid, agent)
@@ -373,11 +358,11 @@ def _maybe_wrap_callbacks(agent) -> None:
         agent.interim_assistant_callback = _thinking_wrapper
         setattr(agent.interim_assistant_callback, "_hls_wrapper", True)
         _logger.debug("HLS: _maybe_wrap_callbacks interim_assistant_callback wrapped")
-    else:
+    elif not _current_interim:
         _logger.debug("HLS: _maybe_wrap_callbacks NO interim_assistant_callback on agent")
 
     # ── TOOL: wrap tool_progress_callback ──
-    if getattr(agent, "tool_progress_callback", None):
+    if getattr(agent, "tool_progress_callback", None) and not wrapped(agent.tool_progress_callback):
         _orig_tool = agent.tool_progress_callback
 
         def _tool_wrapper(event_type, tool_name=None, preview=None, *args, **kwargs):
@@ -398,8 +383,8 @@ def _maybe_wrap_callbacks(agent) -> None:
                         if event_type == "_thinking"
                         else (preview or "")
                     )
-                    # 2026-09-20: Hermes 的 reasoning.available 里塞的是「响应正文前 500 字」
-                    # （本模型没有原生 CoT），直接当思考会让面板显示答案正文。只认真正的思考标签段。
+                    # Old Hermes sent reply text in this slot. Only trust plain
+                    # previews from the new top-level, reasoning-only emitter.
                     try:
                         from ..state.text import split_reasoning_text as _split_rsn
                         reasoning_text = (_split_rsn(_raw or "").get("reasoning_text") or "")
@@ -407,6 +392,14 @@ def _maybe_wrap_callbacks(agent) -> None:
                         reasoning_text = ""
                     if reasoning_text:
                         if on_reasoning_delta(message_id=_eid, text=reasoning_text):
+                            return
+                    elif (event_type == "reasoning.available" and tool_name == "_thinking"
+                          and isinstance(preview, str) and preview.strip()
+                          and not getattr(agent, "_delegate_depth", 0)
+                          and getattr(agent, "_native_reasoning_streamed", None) is False
+                          and callable(getattr(sys.modules.get("agent.turn_response_intake"),
+                                               "_reasoning_preview", None))):
+                        if on_reasoning_delta(message_id=_eid, text=preview, preview=True):
                             return
                     elif on_model_activity(
                         message_id=_eid, source="reasoning.available"
@@ -471,37 +464,31 @@ def _maybe_wrap_callbacks(agent) -> None:
         agent.tool_progress_callback = _tool_wrapper
 
     # Mark wrapper functions so guard can detect them next time
-    if getattr(agent, "stream_delta_callback", None):
-        setattr(agent.stream_delta_callback, "_hls_wrapper", True)
-    # interim_assistant_callback is already marked above (in its wrapper block)
+    for callback in (agent.stream_delta_callback, getattr(agent, "interim_assistant_callback", None)):
+        if callback:
+            setattr(callback, "_hls_wrapper", True)
+            setattr(callback, "_hls_consumed", _stream_consumed_len)
     if getattr(agent, "tool_progress_callback", None):
         setattr(agent.tool_progress_callback, "_hls_wrapper", True)
 
     # ── REASONING: wrap reasoning_callback ──
     _orig_reasoning = getattr(agent, "reasoning_callback", None)
 
-    def _reasoning_wrapper(text, *args, **kwargs):
-        _eid = _resolve_eid(eid, agent)
-        if not _eid:
-            # No ctx — call original if present
-            if _orig_reasoning and not getattr(_orig_reasoning, "_hls_wrapper", False):
-                return _orig_reasoning(text, *args, **kwargs)
-            return
-        try:
-            from .hooks import on_reasoning_delta
+    if not wrapped(_orig_reasoning):
+        def _reasoning_wrapper(text, *args, **kwargs):
+            _eid = _resolve_eid(eid, agent)
+            if _eid and isinstance(text, str) and text:
+                from .hooks import on_reasoning_delta
 
-            if text:
                 on_reasoning_delta(message_id=_eid, text=text)
-        except Exception:
-            _logger.debug("HLS: reasoning_wrapper exception", exc_info=True)
-        if _orig_reasoning and not getattr(_orig_reasoning, "_hls_wrapper", False):
-            return _orig_reasoning(text, *args, **kwargs)
+            if _orig_reasoning:
+                return _orig_reasoning(text, *args, **kwargs)
 
-    agent.reasoning_callback = _reasoning_wrapper
-    setattr(agent.reasoning_callback, "_hls_wrapper", True)
+        agent.reasoning_callback = _reasoning_wrapper
+        setattr(agent.reasoning_callback, "_hls_wrapper", True)
 
     # ── BACKGROUND_REVIEW: wrap background_review_callback ──
-    if getattr(agent, "background_review_callback", None):
+    if getattr(agent, "background_review_callback", None) and not wrapped(agent.background_review_callback):
         _orig_bg = agent.background_review_callback
 
         def _bg_wrapper(message, *args, **kwargs):
