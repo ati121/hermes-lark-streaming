@@ -4,6 +4,21 @@ This public changelog intentionally omits deployment topology, private service
 identifiers, production log excerpts, credentials, and environment-specific
 filesystem paths.
 
+## v1.83 (2026-12-22, personal fork)
+
+### Changed — more complete first answer frame
+
+- Buffer the first short answer fragment on interactive cards for at most 250 ms.
+  Flush earlier once the answer reaches 12 characters or a sentence boundary,
+  so the initial frame is less likely to show a lone word.
+- Keep reasoning previews, tool status and subsequent answer updates on their
+  existing immediate / throttled paths.
+
+### Validation
+
+- Regression tests cover early flush after more text and the bounded 250 ms
+  fallback for short answers.
+
 ## v1.82 (2026-12-20, personal fork)
 
 ### Fixed — Responses API and tool-call decode speed measurement

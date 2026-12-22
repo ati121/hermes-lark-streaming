@@ -304,6 +304,8 @@ def _restore_answer_flush_snapshot(
 _ANSWER_FAST_STREAM_MS = 0.150  # answer-only 节流间隔（150ms，v1.2.1 从 70ms 上调）
 _INTERACTIVE_INTERVAL_SEC = 2.0
 _FIRST_STATUS_GRACE_SEC = 0.150
+_FIRST_ANSWER_GRACE_SEC = 0.250
+_FIRST_ANSWER_MIN_CHARS = 12
 _INTERACTIVE_COOLDOWN_SEC = 12.0
 _INTERACTIVE_RECOVERY_DELAYS = (20.0, 30.0, 60.0)
 _TOOL_HEARTBEAT_INTERVAL_SEC = 15.0
@@ -323,6 +325,13 @@ def _only_preparation_records(session: CardSession) -> bool:
         state and session._response_phase in ("waiting", "compression")
         and session.tool_use.only_passive_steps
         and not (state.answer_text or state.current_reasoning_text or state.reasoning_rounds)
+    )
+
+
+def _first_answer_is_ready(text: str) -> bool:
+    """Avoid a one-word first card frame without delaying complete short sentences."""
+    return len(text.strip()) >= _FIRST_ANSWER_MIN_CHARS or any(
+        mark in text for mark in "。！？.!?…；;\n"
     )
 
 
@@ -733,6 +742,25 @@ class UnifiedControllerMixin:
                 return
         await session.flush.flush_now(lambda: self._do_unified_flush(session))
 
+    async def _flush_initial_answer_after_grace(self, session: CardSession) -> None:
+        """Bound the first interactive answer frame so it contains more than one token."""
+        await asyncio.sleep(_FIRST_ANSWER_GRACE_SEC)
+        with session._stream_lock:
+            state = session.unified_state
+            if (
+                not session._first_answer_flush_pending
+                or session._disposed
+                or not session.accepts_stream_updates
+                or session._first_flush_done
+                or state is None
+                or not state.answer_dirty
+                or self._sess_get(session.message_id) is not session
+            ):
+                return
+            session._first_answer_flush_pending = False
+            session._first_flush_done = True
+        await session.flush.flush_now(lambda: self._do_unified_flush(session))
+
     def _schedule_linear_flush(self, session: CardSession, *, force: bool = False) -> None:
         """Schedule a unified panel flush for the given session."""
         if not session.should_proceed("_schedule_linear_flush"):
@@ -784,6 +812,22 @@ class UnifiedControllerMixin:
 
         # ── First-Token Immediate Flush (首字即显) ──
         if not session._first_flush_done:
+            if (
+                session.interactive_mode
+                and state.answer_dirty
+                and not state.panel_dirty
+                and not state.tool_steps_dirty
+            ):
+                if not _first_answer_is_ready(state.answer_text):
+                    if not session._first_answer_flush_pending:
+                        session._first_answer_flush_pending = True
+                        self._fire_and_forget(
+                            self._flush_initial_answer_after_grace(session), session._loop,
+                        )
+                    return
+                # More text or a sentence boundary arrived during the grace
+                # period; the answer can take the normal immediate first flush.
+                session._first_answer_flush_pending = False
             session._first_flush_done = True
             try:
                 loop = asyncio.get_running_loop()

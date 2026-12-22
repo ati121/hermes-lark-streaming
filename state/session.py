@@ -32,6 +32,7 @@ class CardSession:
         "_disposed",
         "_final_delivery_unconfirmed",
         "_first_flush_done",
+        "_first_answer_flush_pending",
         "_is_continuation",
         "_interactive_last_ack",
         "_interactive_seal_started",
@@ -151,6 +152,7 @@ class CardSession:
         self._was_aborted: bool = False
         self.error_message: str = ""
         self._first_flush_done: bool = False
+        self._first_answer_flush_pending: bool = False
         self._pending_flush: bool = False
         self._preparing_tool_name: str | None = None
         self._response_phase: str = "waiting"

@@ -16,6 +16,7 @@ from hermes_lark_streaming.feishu import (
     FeishuClient,
 )
 from hermes_lark_streaming.state.linear import UnifiedLinearState
+from hermes_lark_streaming.controller import linear_mixin
 
 
 @pytest.fixture
@@ -57,6 +58,36 @@ async def test_first_text_beats_processing_spinner(live_card, kind):
     ctrl._client.update_card.assert_awaited_once()
     assert "first visible words" in json.dumps(ctrl._client.update_card.await_args.args[1])
     assert session.flush.cooldown_until > time.monotonic()
+
+
+async def test_first_short_answer_waits_for_more_text_before_first_frame(live_card):
+    ctrl, session = live_card
+    session.unified_state = UnifiedLinearState()
+    with patch.object(linear_mixin, "_FIRST_ANSWER_GRACE_SEC", 0.03):
+        ctrl.on_answer(message_id=session.message_id, text="We")
+        await asyncio.sleep(0.005)
+        ctrl._client.update_card.assert_not_awaited()
+
+        ctrl.on_answer(message_id=session.message_id, text=" are ready to help.")
+        # The threshold / sentence boundary ends the grace period immediately.
+        await asyncio.sleep(0)
+        assert ctrl._client.update_card.await_count == 1
+        card_json = json.dumps(ctrl._client.update_card.await_args.args[1])
+        assert "We are ready to help." in card_json
+        assert session._first_flush_done
+
+
+async def test_first_short_answer_flushes_after_bounded_grace(live_card):
+    ctrl, session = live_card
+    session.unified_state = UnifiedLinearState()
+    with patch.object(linear_mixin, "_FIRST_ANSWER_GRACE_SEC", 0.01):
+        ctrl.on_answer(message_id=session.message_id, text="We")
+        assert not session._first_flush_done
+        await asyncio.gather(*tuple(ctrl._pending_tasks))
+        ctrl._client.update_card.assert_awaited_once()
+        card_json = json.dumps(ctrl._client.update_card.await_args.args[1])
+        assert '"We"' in card_json
+        assert session._first_flush_done
 
 
 @pytest.mark.parametrize("closed", [False, True])
