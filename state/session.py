@@ -78,7 +78,9 @@ class CardSession:
         "message_id",
         "sequence",
         "seal_task",
-        "state",
+        "_state",
+        "_metric_bucket",
+        "_metric_epoch",
         "standalone",
         "terminal_reason",
         "terminal_source",
@@ -101,7 +103,9 @@ class CardSession:
         self.chat_id = chat_id
         # Internal lifecycle IDs and background task IDs are not IM reply targets.
         self.standalone = standalone or message_id.startswith("hls-recovery-")
-        self.state: str = CardPhase.IDLE
+        self._state = CardPhase.IDLE
+        self._metric_bucket: str | None = None
+        self._metric_epoch: float | None = None
         self.card_msg_id: str | None = None
         self.card_id: str | None = None
         # v1.1.0: card_trace_id — short unique ID for correlating all logs
@@ -189,6 +193,18 @@ class CardSession:
         # only changes the brand is not skipped as "same label".
         self._loading_brand: str | None = None
         self._loading_hint_state: str = "loading_context"
+
+    @property
+    def state(self) -> str:
+        return self._state
+
+    @state.setter
+    def state(self, phase: str) -> None:
+        self._state = phase
+        if self._metric_bucket is not None and phase in TERMINAL_PHASES:
+            from ..aowen import track_card
+
+            track_card(self)
 
     @property
     def accepts_stream_updates(self) -> bool:

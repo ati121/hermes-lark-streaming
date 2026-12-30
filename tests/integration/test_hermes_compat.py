@@ -50,6 +50,11 @@ def _find_source_file(src_dir: Path, module_path: str) -> Path | None:
 
     Searches for both ``<path>.py`` and ``<path>/__init__.py``.
     """
+    # The official Feishu plugin now lives outside the Hermes core checkout.
+    if module_path == 'hermes_plugins.feishu.adapter' and os.environ.get('HERMES_FEISHU_SRC_DIR'):
+        adapter = Path(os.environ['HERMES_FEISHU_SRC_DIR']) / 'adapter.py'
+        if adapter.is_file():
+            return adapter
     # Try direct .py file
     py_file = src_dir / (module_path.replace(".", "/") + ".py")
     if py_file.is_file():
@@ -290,7 +295,8 @@ class TestAIAgent:
 # （源码路径），旧版在 gateway.platforms.feishu。AST fallback 按顺序尝试所有候选路径。
 _FEISHU_ADAPTER_MODULE_CANDIDATES = [
     "gateway.platforms.feishu",         # Legacy path (Hermes < v0.17)
-    "plugins.platforms.feishu.adapter", # v0.17+ source path (always available)
+    "plugins.platforms.feishu.adapter", # bundled plugin
+    "hermes_plugins.feishu.adapter",    # standalone official plugin
 ]
 
 
@@ -531,6 +537,10 @@ class TestMonkeyPatchTargets:
         tree = _parse_ast(hermes_src, module_path)
         if tree is not None and _ast_class_has_method(tree, class_name, method_name):
             return  # Found via AST
+        if class_name == 'FeishuAdapter':
+            tree, _ = _resolve_feishu_adapter_ast(hermes_src)
+            if tree is not None and _ast_class_has_method(tree, class_name, method_name):
+                return
         # Not found — issue a warning (not a failure)
         pytest.skip(
             f"Optional target {class_name}.{method_name} not found in {module_path} "

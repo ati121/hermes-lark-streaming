@@ -335,6 +335,14 @@ def _first_answer_is_ready(text: str) -> bool:
     )
 
 
+def _buffer_first_frame(session: CardSession, state: UnifiedLinearState) -> bool:
+    if (not session.interactive_mode or state.tool_steps_dirty
+            or session._response_phase in ('compression', 'tool', 'tool_preparing')):
+        return False
+    text = state.answer_text or state.current_reasoning_text
+    return bool(text) and not _first_answer_is_ready(text)
+
+
 def _insert_before_action(target_element_id: str, elements: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "action": "add_elements",
@@ -482,6 +490,9 @@ class UnifiedControllerMixin:
     ) -> dict[str, Any]:
         """为普通 interactive 消息渲染完整线性卡片。"""
         state = session.unified_state
+        if not final and session.state == CREATING and state and _buffer_first_frame(session, state):
+            # Keep the fragment pending for the first update after the receipt.
+            state = None
         elements: list[dict[str, Any]] = []
 
         # 老大 2026-09-20: 思考过程常显在折叠面板外面，几行预览 + 展开按钮
@@ -689,8 +700,8 @@ class UnifiedControllerMixin:
             ):
                 status_only = session._pending_flush and not session.unified_state.has_dirty
                 session._pending_flush = False
-                if status_only and session.interactive_mode:
-                    self._schedule_linear_flush(session, force=True)
+                if session.interactive_mode:
+                    self._schedule_linear_flush(session, force=status_only)
                 elif status_only:
                     # A reasoning-status update is not the first visible answer;
                     # keep the immediate-answer flush available for later.
@@ -738,12 +749,13 @@ class UnifiedControllerMixin:
         with session._stream_lock:
             if (session._disposed or not session.accepts_stream_updates
                     or session._response_phase != "responding" or session._first_flush_done
+                    or session._first_answer_flush_pending
                     or self._sess_get(session.message_id) is not session):
                 return
         await session.flush.flush_now(lambda: self._do_unified_flush(session))
 
     async def _flush_initial_answer_after_grace(self, session: CardSession) -> None:
-        """Bound the first interactive answer frame so it contains more than one token."""
+        """Flush a short answer or reasoning preview when its grace period expires."""
         await asyncio.sleep(_FIRST_ANSWER_GRACE_SEC)
         with session._stream_lock:
             state = session.unified_state
@@ -753,7 +765,7 @@ class UnifiedControllerMixin:
                 or not session.accepts_stream_updates
                 or session._first_flush_done
                 or state is None
-                or not state.answer_dirty
+                or not state.has_dirty
                 or self._sess_get(session.message_id) is not session
             ):
                 return
@@ -812,22 +824,14 @@ class UnifiedControllerMixin:
 
         # ── First-Token Immediate Flush (首字即显) ──
         if not session._first_flush_done:
-            if (
-                session.interactive_mode
-                and state.answer_dirty
-                and not state.panel_dirty
-                and not state.tool_steps_dirty
-            ):
-                if not _first_answer_is_ready(state.answer_text):
-                    if not session._first_answer_flush_pending:
-                        session._first_answer_flush_pending = True
-                        self._fire_and_forget(
-                            self._flush_initial_answer_after_grace(session), session._loop,
-                        )
-                    return
-                # More text or a sentence boundary arrived during the grace
-                # period; the answer can take the normal immediate first flush.
-                session._first_answer_flush_pending = False
+            if _buffer_first_frame(session, state):
+                if not session._first_answer_flush_pending:
+                    session._first_answer_flush_pending = True
+                    self._fire_and_forget(
+                        self._flush_initial_answer_after_grace(session), session._loop,
+                    )
+                return
+            session._first_answer_flush_pending = False
             session._first_flush_done = True
             try:
                 loop = asyncio.get_running_loop()
@@ -2209,23 +2213,11 @@ class UnifiedControllerMixin:
             # v1.1.1: 释放重数据（unified_state/text/tool_use），减少内存占用
             # session 留最小元数据等 _prune_stale_sessions 清理
             self._release_session_data_safe(session)
-            # v1.1.0: Record metrics
-            try:
-                from ..aowen import record_card_completed
-                record_card_completed()
-            except Exception:
-                _logger.debug('metrics: record_card_completed failed', exc_info=True)
         else:
             if session.state != TERMINATED and not session._final_delivery_unconfirmed:
                 self._fail_creation(session, "_do_linear_complete_seal_failed")
             # v1.1.1: 失败也释放重数据
             self._release_session_data_safe(session)
-            # v1.1.0: Record metrics
-            try:
-                from ..aowen import record_card_failed
-                record_card_failed()
-            except Exception:
-                _logger.debug('metrics: record_card_failed failed', exc_info=True)
 
         return seal_ok
 
@@ -2453,13 +2445,6 @@ class UnifiedControllerMixin:
             else:
                 self._mark_final_delivery_unconfirmed(session, "interactive_seal")
         self._release_session_data_safe(session, context="interactive ")
-        if not confirmed:
-            return
-        try:
-            from ..aowen import record_card_completed
-            record_card_completed()
-        except Exception:
-            _logger.debug("metrics: record_card_completed failed", exc_info=True)
 
 __all__ = [
     "UnifiedControllerMixin",

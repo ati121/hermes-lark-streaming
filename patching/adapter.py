@@ -180,13 +180,15 @@ def _wrap_feishu_adapter_send(orig_send: Callable) -> Callable:
         # ── Agent path: suppress duplicate text reply ──
         ctx = _msg_ctx.get(None)
         if ctx is not None:
+            if ((ctx.get('chat_id') and ctx['chat_id'] != chat_id)
+                    or (ctx.get('profile_home') is not None and ctx['profile_home'] != hermes_home())):
+                return await orig_send(self_feishu, chat_id, content, reply_to=reply_to, metadata=metadata, **kwargs)
             eid = ctx.get("event_message_id") or ctx.get("message_id") or ""
             if eid:
-                # We're inside an agent message pipeline.
-                # If card was already sent, suppress the gateway's text reply.
-                if ctx.get("card_sent"):
+                if ctx.get("card_sent") or ctx.get('background_delivered'):
                     return _send_result(success=True)
-                else:
+                running = ctx.get('agent_running', bool(ctx.get('event_message_id')))
+                if not ctx.get('completion_failed'):
                     try:
                         from ..controller import get_controller
                         _ctrl = get_controller()
@@ -194,19 +196,30 @@ def _wrap_feishu_adapter_send(orig_send: Callable) -> Callable:
                             # Busy turns may own only an <inbound>-cont-N
                             # session; resolve it just like the stream hooks.
                             _sess = _ctrl._get_session_for_delivery(eid)
-                            if _sess and _sess.card_msg_id:
-                                _logger.info(
-                                    "feishu_adapter_send: suppressing text reply "
-                                    "(card exists for msg=%s, state=%s, card_sent=%s)",
-                                    eid[:12], _sess.state, ctx.get("card_sent"),
-                                )
-                                # Only COMPLETE may latch card_sent: another
-                                # interruption can replace this card and fail.
-                                return _send_result(success=True)
+                            if _sess and _sess.chat_id == chat_id and _sess.card_msg_id:
+                                if content.startswith('Working — iteration ') or _sess.state in ('completed', 'completing'):
+                                    return _send_result(success=True)
+                                if ctx.get('background_task'):
+                                    # Hermes 1.1.2 sends the final background text here
+                                    # and returns None. Claim it only after COMPLETE accepts.
+                                    from .gateway import _fire_complete_hook
+
+                                    streamed = getattr(_sess.unified_state, 'answer_text', '')
+                                    answer = streamed if streamed and content.endswith(streamed) else content
+                                    if _fire_complete_hook(ctx, {'final_response': answer}, aborted=False):
+                                        ctx['background_delivered'] = True
+                                        return _send_result(success=True)
+                                elif running:
+                                    # Intermediate sends do not own final delivery.
+                                    return _send_result(success=True)
                     except Exception:
                         _logger.debug("HLS: suppressed exception", exc_info=True)
-                    # Agent still running, card not yet sent — don't interfere
-                    return await orig_send(self_feishu, chat_id, content, reply_to=reply_to, metadata=metadata, **kwargs)
+                receipt = await orig_send(self_feishu, chat_id, content, reply_to=reply_to, metadata=metadata, **kwargs)
+                if (not running or ctx.get('background_task')) and getattr(receipt, 'success', False):
+                    ctx['native_reply'] = content
+                elif ctx.get('background_task') and getattr(receipt, 'success', None) is False:
+                    ctx['background_unsent'] = content
+                return receipt
 
         # v1.3.2 fix (B3-04): the previous detection used a bare substring
         _stripped = content.strip()

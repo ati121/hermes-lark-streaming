@@ -146,6 +146,7 @@ def on_tool_updated(
     status: str,
     detail: str = "",
     tool_args: dict[str, Any] | None = None,
+    tool_call_id: str = '',
 ) -> bool:
     """[注入点 3] progress_callback — tool.updated."""
     ctrl.on_tool_update(
@@ -154,6 +155,7 @@ def on_tool_updated(
         status=status,
         detail=detail,
         tool_args=tool_args,
+        **({'tool_call_id': tool_call_id} if tool_call_id else {}),
     )
     return True
 

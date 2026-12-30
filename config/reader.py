@@ -124,6 +124,45 @@ def _get_hermes_config_path(home: Path | None = None) -> Path:
 
 _RELOAD_CACHE_TTL = 60.0  # 运行时可变配置缓存 TTL.
 
+
+def _validated_config(path: Path) -> dict[str, Any]:
+    try:
+        data = yaml.safe_load(path.read_text(encoding='utf-8-sig'))
+    except (OSError, UnicodeError, yaml.YAMLError):
+        raise ValueError('无法读取 config.yaml，请检查文件和 YAML 格式。') from None
+    if not isinstance(data, dict) or not data:
+        raise ValueError('config.yaml 必须是非空配置文件。')
+    sec = data.get('hermes_lark_streaming', {})
+    if not isinstance(sec, dict):
+        raise TypeError('hermes_lark_streaming 必须是配置映射。')
+    normalize_text_sizes(sec.get('text_sizes', {}))
+    footer = sec.get('footer', {})
+    if not isinstance(footer, dict):
+        raise TypeError('hermes_lark_streaming.footer 必须是配置映射。')
+    if sec.get('print_strategy', 'delay') not in ('delay', 'fast'):
+        raise ValueError('hermes_lark_streaming.print_strategy 必须是 delay 或 fast。')
+    for key in ('enabled', 'linear', 'panel_expanded', 'streaming_panel_expanded', 'gateway_cards',
+                'busy_supersede_new_card', 'footer.show_label'):
+        flag = footer.get('show_label', False) if key == 'footer.show_label' else sec.get(key, False)
+        if str(flag).lower() not in ('true', 'false', '1', '0', 'yes', 'no', 'on', 'off'):
+            raise ValueError(f'hermes_lark_streaming.{key} 必须是开关值。')
+    fields = footer.get('fields', [])
+    if not isinstance(fields, list) or not (
+        all(isinstance(s, str) for s in fields) or
+        all(isinstance(row, list) and all(isinstance(s, str) for s in row) for row in fields)
+    ):
+        raise ValueError('hermes_lark_streaming.footer.fields 必须是字段列表。')
+    for key in ('print_step', 'max_tool_steps', 'max_reasoning_rounds', 'card_ttl_sec', 'flush_interval_ms'):
+        if key in sec:
+            try:
+                value = float(sec[key])
+                if (isinstance(sec[key], bool) or not math.isfinite(value) or value <= 0
+                        or (key != 'flush_interval_ms' and (not value.is_integer() or int(sec[key]) != value))):
+                    raise ValueError
+            except (ValueError, TypeError, OverflowError):
+                raise ValueError(f'hermes_lark_streaming.{key} 数值无效。') from None
+    return data
+
 def _to_bool(val: Any, default: bool = False) -> bool:
     if isinstance(val, bool):
         return val
@@ -217,9 +256,13 @@ class Config:
         """Drop caches when another holder called ``reload()`` since our last read."""
         current = Config._generation
         if self._seen_generation != current:
-            self._raw = None
-            self._reload_cache = None
-            self._reload_cache_at = 0.0
+            try:
+                data = _validated_config(_get_hermes_config_path(self._home))
+            except (TypeError, ValueError):
+                _logger.warning('Keeping last good profile configuration')
+            else:
+                self._raw = self._reload_cache = data
+                self._reload_cache_at = time.monotonic()
             self._seen_generation = current
 
     def reload(self) -> None:
@@ -230,10 +273,17 @@ class Config:
         singleton, see ``__new__``).
         """
         with Config._generation_lock:
-            Config._generation += 1
-        with self._lock:
-            self._sync_generation()
-        _logger.info("HLS: config reload triggered — caches cleared")
+            path = _get_hermes_config_path(self._home)
+            # An unbound programmatic reload can also invalidate bound profiles
+            # when the default profile has no file. Commands always bind a home.
+            data = _validated_config(path) if self._home is not None or path.exists() else None
+            with self._lock:
+                Config._generation += 1
+                if data is not None:
+                    self._raw = self._reload_cache = data
+                    self._reload_cache_at = time.monotonic()
+                self._seen_generation = Config._generation
+        _logger.info('HLS: configuration reloaded')
 
     @property
     def enabled(self) -> bool:
@@ -465,6 +515,10 @@ class Config:
             self._sync_generation()
             if self._reload_cache is not None and (now - self._reload_cache_at) < _RELOAD_CACHE_TTL:
                 return self._reload_cache
-            self._reload_cache = self._read_hermes_yaml(self._home, " (reload)")
+            try:
+                self._reload_cache = _validated_config(_get_hermes_config_path(self._home))
+            except (TypeError, ValueError):
+                if self._reload_cache is None:
+                    self._reload_cache = self._raw or {}
             self._reload_cache_at = now
             return self._reload_cache

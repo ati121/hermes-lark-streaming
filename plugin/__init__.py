@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
-import shutil
+import os
 import sys
+import tempfile
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -12,6 +14,8 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from .. import __version__
+from ..config import Config
+from ..runtime_globals import shared_object
 
 if TYPE_CHECKING:
     from hermes_cli.plugins import PluginContext
@@ -24,6 +28,7 @@ def _get_hermes_config_path() -> Path:
     return _get_path()
 
 _PLUGIN_NAME = "hermes-lark-streaming"
+_CONFIG_LOCK = shared_object('plugin.config.write_lock', threading.RLock)
 
 # Default config injected into config.yaml on first load.
 _DEFAULT_STREAMING_CONFIG: dict[str, Any] = {
@@ -36,9 +41,7 @@ _DEFAULT_STREAMING_CONFIG: dict[str, Any] = {
     "max_tool_steps": 20,
     "max_reasoning_rounds": 20,
     "footer": {
-        "fields": [
-            ["status", "elapsed", "model", "cost", "compression_exhausted"],
-        ],
+        "fields": Config._default_footer_fields(),
         "show_label": False,
     },
 }
@@ -46,28 +49,15 @@ _DEFAULT_STREAMING_CONFIG: dict[str, Any] = {
 # Hold strong refs to pre-warm tasks (prevent GC per Python docs)
 _prewarm_tasks: set = set()
 
-def _backup_config() -> None:
-    """Back up config.yaml once per install (skips if a backup already exists)."""
-    config_path = _get_hermes_config_path()
-    if not config_path.exists():
-        return
-
-    backup_pattern = f"config.yaml.*.{_PLUGIN_NAME}"
-    parent = config_path.parent
-    existing_backups = list(parent.glob(backup_pattern))
-    if existing_backups:
-        _logger.info("Backup already exists: %s, skipping", existing_backups[0].name)
-        return
-
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    backup_name = f"config.yaml.{timestamp}.{_PLUGIN_NAME}"
-    backup_path = parent / backup_name
-
-    try:
-        shutil.copy2(config_path, backup_path)
-        _logger.info("Backed up config.yaml to %s", backup_path)
-    except Exception:
-        _logger.exception("Failed to back up config.yaml to %s", backup_path)
+def _backup_config(path: Path, original: bytes) -> None:
+    """Keep the exact pre-edit bytes for each actual change, including cleanup."""
+    stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+    backup = path.with_name(f'config.yaml.{stamp}.{_PLUGIN_NAME}')
+    fd = os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_BINARY', 0), 0o600)
+    with os.fdopen(fd, 'wb') as stream:
+        stream.write(original)
+        stream.flush()
+        os.fsync(stream.fileno())
 
 def _prepare_config(cfg: dict[str, Any]) -> dict[str, Any]:
     """Recursively pre-process config dict for YAML dump."""
@@ -79,29 +69,65 @@ def _prepare_config(cfg: dict[str, Any]) -> dict[str, Any]:
             result[k] = v
     return result
 
-def _load_raw_config(config_path) -> dict:
-    return yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+def _load_raw_config(config_path: Path) -> tuple[bytes, dict]:
+    original = config_path.read_bytes()
+    raw = yaml.safe_load(original.decode('utf-8-sig'))
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise TypeError('config.yaml must contain a mapping')
+    return original, raw
 
-def _write_raw_config(config_path, raw: dict) -> None:
-    with open(config_path, "w", encoding="utf-8") as f:
-        yaml.dump(raw, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+def _write_raw_config(config_path: Path, raw: dict, original: bytes) -> None:
+    path = config_path.resolve(strict=True)
+    attrs = path.stat()
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix='.hls-config-')
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as stream:
+            yaml.dump(raw, stream, Dumper=yaml.SafeDumper, default_flow_style=False,
+                      allow_unicode=True, sort_keys=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if yaml.safe_load(temp.read_text(encoding='utf-8')) != raw:
+            raise ValueError('config.yaml round-trip validation failed')
+        if hasattr(os, 'chown'):
+            os.chown(temp, attrs.st_uid, attrs.st_gid)
+        temp.chmod(attrs.st_mode & 0o777)
+        _backup_config(path, original)
+        if path.read_bytes() != original:
+            raise RuntimeError('config.yaml changed during update; refusing to overwrite')
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 def _ensure_streaming_config() -> None:
     """Ensure ``config.yaml`` has a clean top-level ``hermes_lark_streaming`` section."""
+    with _CONFIG_LOCK:
+        _update_config(cleanup=False)
+
+
+def _cleanup_config() -> None:
+    with _CONFIG_LOCK:
+        _update_config(cleanup=True)
+
+
+def _update_config(*, cleanup: bool) -> None:
     config_path = _get_hermes_config_path()
     if not config_path.exists():
         _logger.warning("config.yaml not found at %s, skipping config injection", config_path)
         return
 
     try:
-        raw = _load_raw_config(config_path)
+        original, raw = _load_raw_config(config_path)
         changed = False
 
-        if "hermes_lark_streaming" not in raw:
-            _backup_config()
+        if cleanup and "hermes_lark_streaming" in raw:
+            del raw['hermes_lark_streaming']
+            changed = True
+        elif not cleanup and "hermes_lark_streaming" not in raw:
             raw["hermes_lark_streaming"] = dict(_DEFAULT_STREAMING_CONFIG)
             changed = True
-            _logger.info("Injected top-level hermes_lark_streaming config into %s", config_path)
 
         # NOTE: We intentionally do NOT migrate `show_label` to `footer.show_label` —
         # user may have placed `show_label` at top level for other purposes.
@@ -109,44 +135,18 @@ def _ensure_streaming_config() -> None:
         plugins = raw.get("plugins")
         if isinstance(plugins, dict):
             enabled = plugins.get("enabled")
-            if isinstance(enabled, list) and _PLUGIN_NAME not in enabled:
-                _backup_config()
-                enabled.append(_PLUGIN_NAME)
-                changed = True
-                _logger.info("Added %s to plugins.enabled", _PLUGIN_NAME)
-
-        if changed:
-            _write_raw_config(config_path, _prepare_config(raw))
-    except Exception:
-        _logger.exception("Failed to ensure hermes_lark_streaming config in config.yaml")
-
-def _cleanup_config() -> None:
-    """Remove ``hermes_lark_streaming`` section and ``plugins.enabled`` entry."""
-    config_path = _get_hermes_config_path()
-    if not config_path.exists():
-        return
-
-    try:
-        raw = _load_raw_config(config_path)
-        changed = False
-
-        if "hermes_lark_streaming" in raw:
-            del raw["hermes_lark_streaming"]
-            changed = True
-            _logger.info("Removed top-level hermes_lark_streaming config from %s", config_path)
-
-        plugins = raw.get("plugins")
-        if isinstance(plugins, dict):
-            enabled = plugins.get("enabled")
-            if isinstance(enabled, list) and _PLUGIN_NAME in enabled:
+            if isinstance(enabled, list) and cleanup and _PLUGIN_NAME in enabled:
                 enabled.remove(_PLUGIN_NAME)
                 changed = True
-                _logger.info("Removed %s from plugins.enabled", _PLUGIN_NAME)
+            elif isinstance(enabled, list) and not cleanup and _PLUGIN_NAME not in enabled:
+                enabled.append(_PLUGIN_NAME)
+                changed = True
 
         if changed:
-            _write_raw_config(config_path, raw)
+            _write_raw_config(config_path, _prepare_config(raw), original)
+            _logger.info('Updated plugin configuration (cleanup=%s)', cleanup)
     except Exception:
-        _logger.exception("Failed to clean up hermes_lark_streaming config / plugins.enabled")
+        _logger.exception('Could not update config.yaml; original preserved (cleanup=%s)', cleanup)
 
 def _is_gateway_run_process() -> bool:
     """True when this process is a long-lived ``hermes ... gateway run``.

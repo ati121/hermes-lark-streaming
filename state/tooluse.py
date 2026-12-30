@@ -57,6 +57,8 @@ class ToolStep:
     args: dict[str, Any] | None = None
     passive: bool = False  # Completed preparation records never own the spinner.
     display_detail: tuple[str, str] | None = None  # Immutable started arguments, formatted once.
+    call_id: str = ''
+    archived: dict[str, Any] | None = None
 
 @dataclass(frozen=True)
 class _CodeLabel:
@@ -1989,7 +1991,7 @@ def _step_detail(step: ToolStep, sanitizer: str | None) -> tuple[str, str]:
 class ToolUseTracker:
     """按 session 隔离，每个会话独立生命周期."""
 
-    def __init__(self, max_steps: int = 128) -> None:
+    def __init__(self, max_steps: int | None = None) -> None:
         self._session: ToolSession | None = None
         self._max_steps = max_steps
 
@@ -2043,20 +2045,23 @@ class ToolUseTracker:
         one batch can carry ``read_file`` or a shell command next to
         ``image_generate``, and the side tool is appended after it, so the
         sticky "latest step" rule used to replace 🎨 GPT · 生成图片 with
-        📄 读取文件 for the whole render. Every other case — including a
-        generation that already finished — keeps the sticky behaviour.
+        📄 读取文件 for the whole render. Otherwise show the newest live
+        operation, keeping the last label only while nothing is running.
         """
         if self._session is None:
             return None
         steps = [s for s in self._session.steps if not s.passive]
         if not steps:
             return None
+        running = None
         for step in reversed(steps):
             if step.status not in ("running", "pending"):
                 continue
+            if running is None:
+                running = step
             if _tool_emoji(step.name, step.detail, step.args) in _GENERATION_EMOJI:
                 return step
-        return steps[-1]
+        return running or steps[-1]
 
     @property
     def status_tool_names(self) -> tuple[str, str] | None:
@@ -2082,36 +2087,57 @@ class ToolUseTracker:
             return None
         return _tool_brand(step.name, step.detail, step.args)
 
+    _DETAIL_WINDOW = 128
+
+    def _append(self, step: ToolStep) -> bool:
+        assert self._session is not None
+        steps = self._session.steps
+        if self._max_steps is not None and len(steps) >= self._max_steps:
+            return False
+        steps.append(step)
+        if len(steps) > self._DETAIL_WINDOW:
+            self._archive(steps[-self._DETAIL_WINDOW - 1])
+        return True
+
+    def _archive(self, step: ToolStep) -> None:
+        """Keep a pageable row, releasing potentially large arguments and results."""
+        if step.status in ('running', 'pending') or step.archived is not None:
+            return
+        row = self._display_steps([step])[0]
+        row.update(output='', error='', result_block=None, error_block=None, full_detail='')
+        step.archived = row
+        step.args = step.display_detail = step.result_block = step.error_block = None
+        step.detail = row['detail']
+        step.output = step.error = ''
+
     def record_memory_retrieval(self, elapsed_ms: float, outcome: str = "completed") -> bool:
         if self._session is None:
             self._session = ToolSession(started_at=time.time())
-        if len(self._session.steps) >= self._max_steps:
-            return False
-        self._session.steps.append(ToolStep(
+        return self._append(ToolStep(
             name="viking_prefetch", status="success" if outcome == "completed" else "error",
             elapsed_ms=elapsed_ms, args={"outcome": outcome}, passive=True,
         ))
-        return True
 
-    def record_start(self, name: str, detail: str = "", args: dict[str, Any] | None = None) -> None:
+    def record_start(self, name: str, detail: str = "", args: dict[str, Any] | None = None,
+                     *, call_id: str = '') -> None:
         if self._session is None:
             self._session = ToolSession(started_at=time.time())
         elif self.only_passive_steps:
             self._session.started_at = time.time()
-        if len(self._session.steps) >= self._max_steps:
-            return
-        self._session.steps.append(
+        self._append(
             ToolStep(
                 name=name,
                 status="running",
+                call_id=call_id,
                 detail=detail,
                 started_at=time.time(),
-                args=args if isinstance(args, dict) else None,
+                args=dict(args) if isinstance(args, dict) else None,
             )
         )
 
-    def record_end(self, name: str, *, error: str = "", output: str = "") -> None:
-        """通过名字匹配最近的一个 running 步骤来结束."""
+    def record_end(self, name: str, *, error: str = "", output: str = "", is_error: bool = False,
+                   call_id: str = '', args: dict[str, Any] | None = None) -> None:
+        """Prefer a stable call id, then arguments, then the legacy name match."""
         if self._session is None:
             return
         desc = _resolve_tool_descriptor(name)
@@ -2120,31 +2146,50 @@ class ToolUseTracker:
         if error and sanitizer == "command" and error.lstrip().startswith("{"):
             error = terminal_error_summary(error) or error
         error = _clip_tool_output(error)
-        status = "error" if error else "success"
-        if not error:
+        status = "error" if is_error or error else "success"
+        if status == 'success':
             status = _magpie_media_status(name, output) or status
         # Hermes is not consistent about casing between the started and
         # completed events. A strict comparison left the started row stuck at
         # "running" forever, which also pinned the spinner to that tool.
         target = _normalize_tool_name(name)
-        for step in reversed(self._session.steps):
-            if _normalize_tool_name(step.name) == target and step.status == "running":
-                step.status = status
-                step.error = error
-                step.output = output
-                step.elapsed_ms = (time.time() - step.started_at) * 1000 if step.started_at is not None else 0.0
-                if error:
-                    step.error_block = _build_display_block(error, "text", sanitizer=sanitizer)
-                elif output:
-                    step.result_block = _build_display_block(output, "json", sanitizer=sanitizer)
-                return
-        if len(self._session.steps) >= self._max_steps:
-            # A result with no matching start must not grow the session past
-            # the same cap record_start enforces.
+        steps = self._session.steps
+        match = None
+        for i in range(len(steps) - 1, -1, -1):
+            step = steps[i]
+            if call_id and step.call_id:
+                if step.call_id != call_id:
+                    continue
+                if step.status != 'running':
+                    return
+                match = i
+                break
+            if step.status != 'running' or _normalize_tool_name(step.name) != target:
+                continue
+            if args and step.args and not all(k in step.args and step.args[k] == v for k, v in args.items()):
+                continue
+            if match is None or (args and step.args and not steps[match].args):
+                match = i
+            if not call_id and (not args or step.args):
+                break
+        if match is not None:
+            step = steps[match]
+            step.call_id = call_id or step.call_id
+            step.status = status
+            step.error = error
+            step.output = output
+            step.elapsed_ms = (time.time() - step.started_at) * 1000 if step.started_at is not None else 0.0
+            if error:
+                step.error_block = _build_display_block(error, 'text', sanitizer=sanitizer)
+            elif output:
+                step.result_block = _build_display_block(output, 'json', sanitizer=sanitizer)
+            if match < len(steps) - self._DETAIL_WINDOW:
+                self._archive(step)
             return
-        self._session.steps.append(
+        self._append(
             ToolStep(
                 name=name,
+                call_id=call_id,
                 status=status,
                 detail=error or output,
                 output=output,
@@ -2159,8 +2204,15 @@ class ToolUseTracker:
         """构建用于卡片渲染的步骤列表 — 与 openclaw 结构对齐."""
         if self._session is None:
             return []
+        return self._display_steps(self._session.steps)
+
+    @staticmethod
+    def _display_steps(records: list[ToolStep]) -> list[dict[str, Any]]:
         steps = []
-        for s in self._session.steps:
+        for s in records:
+            if s.archived is not None:
+                steps.append(dict(s.archived))
+                continue
             desc = _resolve_tool_descriptor(s.name)
             base_title, base_title_zh = _tool_display_names(s.name, s.detail, s.args)
             if s.name == "viking_prefetch":

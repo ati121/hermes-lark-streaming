@@ -8,6 +8,7 @@ from typing import Any
 
 from . import (
     _msg_ctx,
+    _non_feishu_turn,
     _thread_local_ctx,
     _logger,
     _session_contexts,
@@ -69,6 +70,8 @@ def _resolve_eid(fallback_eid: str | None, agent=None) -> str | None:
     across turns.  Prefer the live session registry before the closure's
     fallback id so those callbacks cannot write into the previous card.
     """
+    if _non_feishu_turn.get():
+        return None
     _eid = _current_context_eid()
     if _eid:
         return _eid
@@ -97,6 +100,8 @@ def _maybe_wrap_callbacks(agent) -> None:
     # Wrapping them would mix auxiliary requests and reasoning/answer text into
     # the live card and replace its agent reference for cost/cache accounting.
     # ``_persist_disabled`` is Hermes' marker for these detached forks.
+    if _non_feishu_turn.get():
+        return
     if getattr(agent, "_persist_disabled", False):
         _logger.debug(
             "HLS: skip detached fork (persist disabled) session=%s",
@@ -455,6 +460,7 @@ def _maybe_wrap_callbacks(agent) -> None:
                         status=_tool_status,
                         detail=_tool_detail,
                         tool_args=_tool_args,
+                        tool_call_id=str(kwargs.get('tool_call_id') or kwargs.get('call_id') or ''),
                     ):
                         return
             except Exception:

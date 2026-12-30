@@ -68,7 +68,6 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
         self._busy_trigger_lock = threading.Lock()
         self._initialized = False
         self._init_lock = asyncio.Lock()
-        self._session_ttl = self._cfg.card_duration_sec
         self._loop: asyncio.AbstractEventLoop | None = None
         # v1.3.2 fix: hold strong references to fire-and-forget tasks to prevent
         # GC from collecting them mid-execution (asyncio only holds weak refs).
@@ -89,6 +88,15 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
         with self._sessions_lock:
             existing = self._sessions.get(key)
             if existing is None:
+                if isinstance(session, CardSession) and key == session.message_id:
+                    from ..aowen import track_card
+
+                    # Worker callbacks can run before the create coroutine gets
+                    # its first turn, including an entire short tool call.
+                    if session.unified_state is None and not session.is_terminal_phase:
+                        session.linear = True
+                        session.unified_state = UnifiedLinearState()
+                    track_card(session)
                 self._sessions[key] = session
             return existing
 
@@ -107,16 +115,24 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
         with self._sessions_lock:
             return list(self._sessions.values())
 
+    @property
+    def _session_ttl(self) -> int:
+        return self._cfg.card_duration_sec
+
     def _sess_active_count(self) -> int:
         """Thread-safe count of non-terminal (active) sessions."""
         with self._sessions_lock:
-            return sum(1 for s in self._sessions.values() if not s.is_terminal_phase)
+            return len({id(s) for s in self._sessions.values() if not s.is_terminal_phase})
 
     def _sess_clear(self) -> None:
         """Thread-safe clear of all sessions (used by unregister)."""
         with self._sessions_lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
+        with self._interrupt_map_lock:
+            self._interrupt_map.clear()
+        with self._continuation_map_lock:
+            self._continuation_map.clear()
         for session in sessions:
             self._dispose_session(session)
 
@@ -128,6 +144,10 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
         if not isinstance(session, CardSession):
             return
         session._disposed = True
+        if session._metric_bucket == 'active_sessions':
+            from ..aowen import track_card
+
+            track_card(session)
         session.cancel_tool_heartbeat()
         session.fallback_card = None
         session.continuation_cards.clear()
@@ -159,8 +179,7 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
             # again.  Cheap because it is read on hot paths.  The verdict is tied
             # to the Config generation so ``/aowen config reload`` (which bumps
             # it) still lets ``enabled: false`` take effect without a restart.
-            if enabled:
-                self._unscoped_enabled = True
+            self._unscoped_enabled = True if enabled else None
             self._unscoped_enabled_gen = Config._generation
         return enabled
 
@@ -435,10 +454,8 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
         # anchor_id 设为原 anchor_id（reply 时仍回复到用户原始消息，保持线程上下文）
         new_session.anchor_id = anchor_id if anchor_id != new_message_id else None
         new_session._is_continuation = True
-        # v1.4.0 fix: 预先创建 unified_state + 标记 linear=True，避免 on_answer 在
-        new_session.linear = True
-        new_session.unified_state = UnifiedLinearState()
-        self._sess_put(new_message_id, new_session)
+        if self._sess_put_if_absent(new_message_id, new_session) is not None:
+            return None
         # 不抢 anchor_id key——原 session 仍可能用 anchor_id 作 alias key，
         # 新 session 只通过 new_message_id 索引（避免覆盖原 alias 引发误清理）。
 
@@ -738,12 +755,6 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
             )
             if not existing._card_ready.is_set():
                 self._fire_and_forget(self._do_create_linear_card(existing), loop)
-            try:
-                from ..aowen import record_card_created, set_active_sessions
-                record_card_created()
-                set_active_sessions(self._sess_active_count())
-            except Exception:
-                _logger.debug('metrics: record_card_created failed (reuse path)', exc_info=True)
             return
 
         session = CardSession(message_id, chat_id, loop, standalone=standalone)
@@ -758,16 +769,8 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
             return
         if anchor_id and anchor_id != message_id:
             session.anchor_id = anchor_id
-            self._sess_put(anchor_id, session)
+            self._sess_put_if_absent(anchor_id, session)
         _logger.info("HLS: session created msg=%s trace=%s chat=%s anchor=%s", (message_id or "?")[:12], session.card_trace_id, chat_id[:12], (anchor_id or "")[:12])
-
-        # v1.1.0: Record metrics
-        try:
-            from ..aowen import record_card_created, set_active_sessions
-            record_card_created()
-            set_active_sessions(self._sess_active_count())
-        except Exception:
-            _logger.debug('metrics: record_card_created failed', exc_info=True)
 
         self._fire_and_forget(self._do_create_linear_card(session), loop)
 
@@ -1295,6 +1298,7 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
         status: str,
         detail: str = "",
         tool_args: dict[str, Any] | None = None,
+        tool_call_id: str = '',
     ) -> None:
         """工具调用事件."""
         if not self.enabled:
@@ -1312,13 +1316,16 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
                 session._compression_previous_phase = None
                 session._preparing_tool_name = None
                 session._response_phase = "tool"
-                session.tool_use.record_start(tool_name, detail, args=tool_args)
+                session.tool_use.record_start(tool_name, detail, args=tool_args, call_id=tool_call_id)
             else:
                 is_error = status in ("error", "failed")
                 session.tool_use.record_end(
                     tool_name,
                     error=detail if is_error else "",
                     output="" if is_error else detail,
+                    is_error=is_error,
+                    call_id=tool_call_id,
+                    args=tool_args,
                 )
 
             if session.unified_state is None:
@@ -1430,13 +1437,6 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
         session.flush.mark_completed()
         _logger.info("on_aborted: msg=%s state=ABORTED", (message_id or "?")[:12])
 
-        # v1.1.0: Record metrics
-        try:
-            from ..aowen import record_card_aborted
-            record_card_aborted()
-        except Exception:
-            _logger.debug('metrics: record_card_aborted failed', exc_info=True)
-
         self._complete_session(session)
 
     def _abort_session_now(self, session: CardSession, message_id: str, *, note: str = "") -> None:
@@ -1463,6 +1463,9 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
         # this lifecycle callback could abort the fresh destination card.
         new_session = self._continuation_session_for(new_message_id) or self._sess_get(new_message_id)
         old_session = self._get_active_session(old_message_id)
+        if (not chat_id or old_message_id == new_message_id
+                or any(s.chat_id != chat_id for s in (old_session, new_session) if s is not None)):
+            return
         # When busy won the race, both ids already route to the new card.
         # That card is the destination of this interrupt, not its victim.
         if old_session is not None and old_session is not new_session:
@@ -1539,7 +1542,7 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
                         )
                     else:
                         if reply_anchor_id:
-                            self._sess_put(reply_anchor_id, session)
+                            self._sess_put_if_absent(reply_anchor_id, session)
                         _logger.info(
                             "on_interrupted: create new msg=%s chat=%s anchor=%s",
                             new_message_id[:12],
@@ -1549,6 +1552,8 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
                         # v1.1.0 (Task 1.1+1.2): linear is the only creation path now.
                         self._fire_and_forget(self._do_create_linear_card(session), loop)
 
+        if old_session is None or old_session is new_session or not self._sess_get(new_message_id):
+            return
         # v1.3.0: protect _interrupt_map with its own lock (separate from
         # _sessions_lock to avoid holding both locks simultaneously → deadlock risk)
         with self._interrupt_map_lock:
@@ -1625,8 +1630,13 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
             with self._interrupt_map_lock:
                 redirected_id = self._interrupt_map.pop(message_id, None)
             if redirected_id is not None:
+                if aborted:
+                    return bool(direct_session and direct_session._was_aborted)
                 # 也检查重定向的 session 是否已在完成中
                 redir_session = self._sess_get(redirected_id)
+                if (direct_session is None or redir_session is None
+                        or redir_session.chat_id != direct_session.chat_id):
+                    return False
                 if redir_session is not None and redir_session.state in (COMPLETING, COMPLETED):
                     _logger.info(
                         "on_completed: idempotent (redirected), msg=%s -> %s state=%s",
@@ -1816,25 +1826,25 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
                     _logger.warning("background review text fallback failed", exc_info=True)
 
     def _cleanup(self, message_id: str) -> None:
-        session = self._sess_pop(message_id)
-        if session is None:
-            return
-        anchor = getattr(session, "anchor_id", None)
-        if anchor:
-            with self._sessions_lock:
-                if self._sessions.get(anchor) is session:
-                    del self._sessions[anchor]
+        with self._sessions_lock:
+            session = self._sessions.pop(message_id, None)
+            ids = {message_id}
+            if session is not None:
+                for key in (getattr(session, 'message_id', None), getattr(session, 'anchor_id', None)):
+                    if key and self._sessions.get(key) is session:
+                        ids.add(key)
+                        del self._sessions[key]
         with self._interrupt_map_lock:
-            stale_keys = [k for k, v in self._interrupt_map.items() if v == message_id]
+            stale_keys = [k for k, v in self._interrupt_map.items() if k in ids or v in ids]
             for k in stale_keys:
                 del self._interrupt_map[k]
         # v1.4.0 fix: 清理 _continuation_map 中以本 message_id 为 old 或 new 的条目。
         with self._continuation_map_lock:
-            self._continuation_map.pop(message_id, None)
-            stale_cont_keys = [k for k, v in self._continuation_map.items() if v == message_id]
+            stale_cont_keys = [k for k, v in self._continuation_map.items() if k in ids or v in ids]
             for k in stale_cont_keys:
                 del self._continuation_map[k]
-        self._dispose_session(session)
+        if session is not None:
+            self._dispose_session(session)
 
     def _release_session_data(self, session: CardSession) -> None:
         """完成后释放重数据，仅保留最小元数据供 TTL 追踪."""
@@ -2038,8 +2048,9 @@ class StreamCardController(ControllerMixin, UnifiedControllerMixin):
         now = time.time()
         # v1.3.0 P1-05: show longer msg_id in prune logs for easier log correlation.
         # v1.3.0 P1-01: use thread-safe snapshot to avoid RuntimeError.
+        ttl = self._session_ttl
         for mid, s in self._sess_items_snapshot():
-            if mid is None or now - s.created_at <= self._session_ttl:
+            if mid is None or now - s.created_at <= ttl:
                 continue
             repair = getattr(s, "seal_task", None)
             if repair is not None and not repair.done():

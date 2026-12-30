@@ -9,10 +9,10 @@ from typing import Any, Callable
 
 from .. import __version__
 from ..config import hermes_home
-from ..state.phase import TERMINAL_PHASES
 from . import (
     _cron_delivery_ctx,
     _msg_ctx,
+    _non_feishu_turn,
     _started_msg_ids,
     _started_msg_ids_lock,
     _thread_local_ctx,
@@ -246,11 +246,34 @@ def _wrap_handle_message(orig: Callable) -> Callable:
 
     return wrapper
 
+def _abort_open_card(message_id: str) -> None:
+    """Release an unfinished turn without exposing the exception to the chat."""
+    try:
+        from ..controller import get_controller
+
+        ctrl = get_controller()
+        session = ctrl._get_session_for_delivery(message_id)
+        if session and session.accepts_stream_updates:
+            ctrl.on_aborted(message_id=message_id)
+    except Exception:
+        _logger.debug('HLS: could not close unfinished card', exc_info=True)
+
+
 def _wrap_handle_message_with_agent(orig: Callable) -> Callable:
-    """Inject START hook at entry and ABORT/INTERRUPT detection on return."""
+    """Own the inbound card until a completion or native fallback takes over."""
 
     @functools.wraps(orig)
     async def wrapper(self, event, source, *args, **kwargs):
+        platform = getattr(source, 'platform', None)
+        platform = getattr(platform, 'value', platform)
+        if isinstance(platform, str) and platform and platform.lower() not in ('feishu', 'lark'):
+            token = _msg_ctx.set(None)
+            skip = _non_feishu_turn.set(True)
+            try:
+                return await orig(self, event, source, *args, **kwargs)
+            finally:
+                _non_feishu_turn.reset(skip)
+                _msg_ctx.reset(token)
         mid = getattr(event, "message_id", None) or getattr(event, "reply_to_message_id", None)
         anchor_id = self._reply_anchor_for_event(event)
         standalone = getattr(event, "internal", False) or not mid
@@ -267,7 +290,7 @@ def _wrap_handle_message_with_agent(orig: Callable) -> Callable:
             )
         chat_id = source.chat_id if hasattr(source, "chat_id") else ""
 
-        # Track this message as started (for interrupt detection)
+        # Diagnostics only. Interrupts are signalled by the busy/recursive hooks.
         with _started_msg_ids_lock:
             _started_msg_ids.add(mid)
 
@@ -289,131 +312,40 @@ def _wrap_handle_message_with_agent(orig: Callable) -> Callable:
             "standalone": standalone,
             "profile_home": hermes_home(),
             "event_message_id": "",  # filled by _wrap_run_agent
+            "agent_running": False,
             "card_sent": False,
             "_msg_start_time": time.monotonic(),  # 自计时：替代无法获取的 _response_time 局部变量
         }
-        _msg_ctx.set(msg_context)
-
-        # v1.3.4 fix (P1): 确保 orig() 抛异常时 _msg_ctx / _started_msg_ids
-        # 导致 _msg_ctx 保留 stale event_message_id，下一条消息的
-        # FeishuAdapter.send() 被静默抑制（"卡片不出现" bug）。
-        def _hls_cleanup_ctx() -> None:
-            with _started_msg_ids_lock:
-                _started_msg_ids.discard(mid)
-            _msg_ctx.set(None)
-            _thread_local_ctx.data = None
-
+        token = _msg_ctx.set(msg_context)
+        ctx = msg_context
         try:
             result = await orig(self, event, source, *args, **kwargs)
-        except BaseException:
-            _hls_cleanup_ctx()
-            raise
-
-        # point to the new message's context. We must use the original
-        ctx = msg_context
-
-        # AST injection, so we return None to simulate "stale agent result",
-        if result is not None:
-            if ctx and ctx.get("card_sent"):
-                _logger.info(
-                    "card already sent for msg=%s, suppressing gateway reply",
-                    mid[:12],
-                )
-                _hls_cleanup_ctx()
+            if ctx.get('card_sent') or (isinstance(result, str) and result == ctx.get('native_reply')):
                 return None
-            try:
-                from ..controller import get_controller
-                _ctrl = get_controller()
-                if _ctrl and _ctrl.enabled:
-                    _eid = ctx.get("event_message_id", "") if ctx else ""
-                    if _eid:
-                        _sess = _ctrl._get_session_for_delivery(_eid)
-                        if _sess and _sess.card_msg_id:
-                            _logger.info(
-                                "card session exists for msg=%s (state=%s), suppressing gateway reply",
-                                mid[:12], _sess.state,
-                            )
-                            ctx["card_sent"] = True
-                            _hls_cleanup_ctx()
-                            return None
-            except Exception:
-                _logger.warning("HLS: suppressed exception", exc_info=True)
-        # None (the "Discarding stale agent result" path or the
-        if result is None:
-            if ctx and ctx.get("card_sent"):
-                # Bug fix: Hermes returns None when already_sent=True (our
-                # interrupt. Without the session-active check, stale message
-                with _started_msg_ids_lock:
-                    others = _started_msg_ids - {mid}
-                _real_interrupt = False
-                if others:
-                    # Verify the "other" message is genuinely active:
-                    # it must have an active (non-terminal) card session.
-                    try:
-                        from ..controller import get_controller
-                        _ctrl = get_controller()
-                        if _ctrl and _ctrl.enabled:
-                            for _other_mid in others:
-                                _other_sess = _ctrl._sess_get(_other_mid)
-                                if _other_sess and _other_sess.state not in TERMINAL_PHASES and _other_sess.state != "completing":
-                                    _real_interrupt = True
-                                    _interrupt_new_mid = _other_mid
-                                    break
-                        else:
-                            # No controller — fall back to old behavior
-                            _real_interrupt = True
-                            _interrupt_new_mid = next(iter(others))
-                    except Exception:
-                        _real_interrupt = bool(others)
-                        _interrupt_new_mid = next(iter(others)) if others else None
-                if _real_interrupt:
-                    try:
-                        from .hooks import on_message_interrupted
-
-                        on_message_interrupted(
-                            message_id=mid,
-                            new_message_id=_interrupt_new_mid,
-                            chat_id=chat_id,
-                            anchor_id=anchor_id,
-                        )
-                    except Exception:
-                        _logger.warning("HLS: suppressed exception", exc_info=True)
-                # else: card completed normally, Hermes returned None
-                #       to suppress text reply — NOT an abort.
-            else:
-                # Card was never sent — real abort (error, reset, /stop, etc.)
+            # A receipt for a placeholder does not prove delivery of the reply.
+            # If Hermes bypassed COMPLETE, explicitly hand the final text over.
+            eid = ctx.get('event_message_id') or mid
+            if isinstance(result, str) and result.strip() and not ctx.get('completion_failed'):
                 try:
-                    from .hooks import on_message_aborted
+                    from ..controller import get_controller
 
-                    on_message_aborted(message_id=mid)
+                    ctrl = get_controller()
+                    session = ctrl._get_session_for_delivery(eid)
+                    if (session and session.chat_id == chat_id and session.card_msg_id
+                            and ctrl.on_completed(message_id=eid, answer=result,
+                                                  duration=time.monotonic() - ctx['_msg_start_time'])):
+                        ctx['card_sent'] = True
+                        return None
                 except Exception:
-                    _logger.warning("HLS: suppressed exception", exc_info=True)
-        elif ctx and ctx.get("card_sent"):
-            try:
-                from ..controller import get_controller
-                _ctrl = get_controller()
-                if _ctrl and _ctrl.enabled:
-                    _eid = ctx.get("event_message_id", "")
-                    if _eid:
-                        _sess = _ctrl._sess_get(_eid)
-                        if _sess and _sess.state not in TERMINAL_PHASES and _sess.state != "completing":
-                            _logger.info(
-                                "card session stuck in non-terminal state for msg=%s "
-                                "(state=%s, card_sent=%s), firing abort",
-                                mid[:12], _sess.state, ctx.get("card_sent"),
-                            )
-                            try:
-                                from .hooks import on_message_aborted
-                                on_message_aborted(message_id=mid)
-                            except Exception:
-                                _logger.warning("HLS: suppressed exception", exc_info=True)
-            except Exception:
-                _logger.warning("HLS: suppressed exception", exc_info=True)
-        # v1.3.4 fix (P1): cleanup on normal exit path (early returns and
-        # exceptions handled by _hls_cleanup_ctx above).
-        _hls_cleanup_ctx()
-
-        return result
+                    _logger.warning('HLS: keeping native final reply', exc_info=True)
+            return result
+        finally:
+            if not ctx.get('card_sent'):
+                _abort_open_card(mid)
+            with _started_msg_ids_lock:
+                _started_msg_ids.discard(mid)
+            _msg_ctx.reset(token)
+            _thread_local_ctx.data = None
 
     return wrapper
 
@@ -520,9 +452,10 @@ def _wrap_run_agent(orig: Callable) -> Callable:
         channel_prompt=None,
         **kwargs,
     ):
-        # message's ID. We must create a fresh context for the recursive call
-        _saved_parent_ctx = None  # Will hold parent context for restoration
-        _original_msg_context_ref = None  # Reference to the original msg_context dict
+        # A real follow-up owns a new card. Eventless recursion continues the
+        # same card and must retain its usage totals and completion callbacks.
+        _saved_parent_ctx = None
+        _original_msg_context_ref = None
         ctx = _msg_ctx.get()
         # A resumed/recovery turn may not carry Hermes' platform event id.
         # The message wrapper above still gives it an internal id so all
@@ -536,7 +469,7 @@ def _wrap_run_agent(orig: Callable) -> Callable:
             if _interrupt_depth > 0 and ctx.get("event_message_id") != effective_event_message_id:
                 # BUG FIX (v0.15.4): We must keep a reference to the original
                 _original_msg_context_ref = ctx.get("_original_msg_context_ref") or ctx
-                _saved_parent_ctx = dict(ctx)  # Save a copy for restoration after orig()
+                _saved_parent_ctx = ctx
                 ctx = {
                     "message_id": effective_event_message_id,
                     "chat_id": getattr(source, "chat_id", None) or ctx.get("chat_id", ""),
@@ -578,16 +511,18 @@ def _wrap_run_agent(orig: Callable) -> Callable:
             else:
                 ctx["event_message_id"] = effective_event_message_id
             _totals_for_context(ctx)
+            was_running = ctx.get('agent_running', False)
+            ctx['agent_running'] = True
             # Copy to thread-local for thread-pool workers
             _thread_local_ctx.data = dict(ctx)
 
         _registered_session_id = str(session_id or "")
+        registration = None
         if _registered_session_id and ctx is not None:
+            registration = dict(ctx)
             with _session_contexts_lock:
-                _session_contexts[_registered_session_id] = dict(ctx)
+                _session_contexts[_registered_session_id] = registration
 
-        # v1.3.4 fix (P1): 确保 orig() 抛异常时 _saved_parent_ctx 被恢复。
-        # 错误的 message_id（"wrong card gets completion" bug）。
         try:
             result = await orig(
                 self,
@@ -604,21 +539,22 @@ def _wrap_run_agent(orig: Callable) -> Callable:
                 **kwargs,
             )
         except BaseException:
-            if _registered_session_id:
-                with _session_contexts_lock:
-                    _session_contexts.pop(_registered_session_id, None)
             if _saved_parent_ctx is not None:
+                _abort_open_card(effective_event_message_id)
                 _msg_ctx.set(_saved_parent_ctx)
                 _thread_local_ctx.data = dict(_saved_parent_ctx)
             raise
+        finally:
+            if ctx is not None and effective_event_message_id:
+                ctx['agent_running'] = was_running
+            if registration is not None:
+                with _session_contexts_lock:
+                    if _session_contexts.get(_registered_session_id) is registration:
+                        _session_contexts.pop(_registered_session_id, None)
 
-        # We must fire B's COMPLETE hook first (with B's result), then
-        # Previous bug: only A's ABORTED COMPLETE was fired, leaving
-        # - B's card quotes A's text (stale session content)
-        ctx = _msg_ctx.get()
         if _saved_parent_ctx is not None:
-            # Step 1: Fire B's (child) COMPLETE hook normally
-            if ctx is not None:
+            # Step 1: Fire B's COMPLETE only if it was the last follow-up.
+            if not ctx.get('child_completed'):
                 try:
                     card_sent_child = _fire_complete_hook(
                         ctx, result, warn_prefix="child ", strict_result=True,
@@ -643,16 +579,20 @@ def _wrap_run_agent(orig: Callable) -> Callable:
                     aborted=True,
                     error_message="Interrupted by new message",
                 )
-                _saved_parent_ctx["card_sent"] = True
-                # BUG FIX (v0.15.4): Also set card_sent on the original
-                if _original_msg_context_ref is not None:
-                    _original_msg_context_ref["card_sent"] = True
-                # Also mark already_sent so Hermes's gateway doesn't send text reply
-                if isinstance(result, dict):
-                    result["already_sent"] = True
             except Exception:
                 _logger.debug("run_agent: parent ABORTED completion failed", exc_info=True)
-        elif ctx is not None:
+            _saved_parent_ctx['child_completed'] = True
+            _saved_parent_ctx['card_sent'] = bool(ctx.get('card_sent'))
+            _saved_parent_ctx['completion_failed'] = not _saved_parent_ctx['card_sent']
+            if _saved_parent_ctx['card_sent']:
+                _original_msg_context_ref["card_sent"] = True
+                if isinstance(result, dict):
+                    result["already_sent"] = True
+            else:
+                _abort_open_card(effective_event_message_id)
+            _msg_ctx.set(_saved_parent_ctx)
+            _thread_local_ctx.data = dict(_saved_parent_ctx)
+        elif ctx is not None and not ctx.get('child_completed'):
             try:
                 card_sent = _fire_complete_hook(ctx, result, strict_result=True)
                 if card_sent:
@@ -660,15 +600,7 @@ def _wrap_run_agent(orig: Callable) -> Callable:
                     ctx["card_sent"] = True
             except Exception:
                 _logger.warning("HLS: suppressed exception", exc_info=True)
-        # _msg_ctx now points to the child message's context. We must
-        if _saved_parent_ctx is not None:
-            _msg_ctx.set(_saved_parent_ctx)
-            _thread_local_ctx.data = dict(_saved_parent_ctx)
-
-        if _registered_session_id:
-            with _session_contexts_lock:
-                _session_contexts.pop(_registered_session_id, None)
-
+            ctx['completion_failed'] = not ctx.get('card_sent')
         return result
 
     return wrapper
@@ -712,7 +644,7 @@ def _wrap_run_conversation(orig: Callable) -> Callable:
         if _has_persist_ts:
             call_kwargs["persist_user_timestamp"] = persist_user_timestamp
         call_kwargs.update(kwargs)
-        if _msg_ctx.get() is not None or getattr(self, "_persist_disabled", False):
+        if _non_feishu_turn.get() or _msg_ctx.get() is not None or getattr(self, "_persist_disabled", False):
             return orig(self, user_message, **call_kwargs)
         session_id = str(getattr(self, "session_id", None) or "")
         with _session_contexts_lock:
@@ -733,11 +665,18 @@ def _wrap_run_background_task(orig: Callable) -> Callable:
     """Inject START/COMPLETE hooks for ``/background`` tasks so they get streaming cards."""
 
     @functools.wraps(orig)
-    async def wrapper(self, prompt, source, task_id, **kwargs):
+    async def wrapper(self, prompt, source, task_id, *args, **kwargs):
         # Only intercept Feishu platform
-        platform_name = getattr(getattr(source, "platform", None), "value", "").lower()
+        platform = getattr(source, 'platform', None)
+        platform_name = str(getattr(platform, 'value', platform)).lower()
         if platform_name not in ("feishu", "lark"):
-            return await orig(self, prompt, source, task_id, **kwargs)
+            token = _msg_ctx.set(None)
+            skip = _non_feishu_turn.set(True)
+            try:
+                return await orig(self, prompt, source, task_id, *args, **kwargs)
+            finally:
+                _non_feishu_turn.reset(skip)
+                _msg_ctx.reset(token)
 
         chat_id = getattr(source, "chat_id", "")
 
@@ -748,6 +687,8 @@ def _wrap_run_background_task(orig: Callable) -> Callable:
             "chat_id": chat_id,
             "anchor_id": None,  # No reply anchor for background tasks
             "standalone": True,
+            "background_task": True,
+            "profile_home": hermes_home(),
             "event_message_id": task_id,  # Use task_id so callbacks find a valid eid
             "card_sent": False,
             "_msg_start_time": time.monotonic(),
@@ -769,14 +710,20 @@ def _wrap_run_background_task(orig: Callable) -> Callable:
         # card to suppress duplicate output. Never replace the shared adapter.
         # v1.3.4 fix (P1): orig() + COMPLETE hook 都在 try 块内，finally
         try:
-            result = await orig(self, prompt, source, task_id, **kwargs)
+            result = await orig(self, prompt, source, task_id, *args, **kwargs)
 
             # ── Fire COMPLETE hook ──
             ctx = _msg_ctx.get()
             if ctx is not None:
+                if ctx.get('native_reply'):
+                    _abort_open_card(task_id)
+                    return result
                 try:
-                    card_sent = _fire_complete_hook(
-                        ctx, result,
+                    # A fast task may try native delivery before the placeholder
+                    # lands. Preserve its answer if the adapter rejected it.
+                    completion = result or {'final_response': ctx.get('background_unsent', '')}
+                    card_sent = ctx.get('background_delivered') or _fire_complete_hook(
+                        ctx, completion,
                         message_id=task_id,
                         warn_prefix=None,
                         aborted=False,
@@ -785,13 +732,18 @@ def _wrap_run_background_task(orig: Callable) -> Callable:
 
                     if card_sent:
                         ctx["card_sent"] = True
-                        # Mark result so upstream knows card was sent
-                        if result is not None and isinstance(result, dict):
+                        if isinstance(result, dict):
                             result["_hls_card_sent"] = True
+                    else:
+                        _abort_open_card(task_id)
                 except Exception:
                     _logger.debug("background task COMPLETE hook failed", exc_info=True)
+                    _abort_open_card(task_id)
 
             return result
+        except BaseException:
+            _abort_open_card(task_id)
+            raise
         finally:
             _msg_ctx.reset(context_token)
             _thread_local_ctx.data = previous_local

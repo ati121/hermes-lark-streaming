@@ -4,6 +4,47 @@ This public changelog intentionally omits deployment topology, private service
 identifiers, production log excerpts, credentials, and environment-specific
 filesystem paths.
 
+## v1.85 (2026-12-30, personal fork)
+
+### Fixed — delivery, lifecycle, and operation history
+
+- Keep every tool operation in the card history, including sub-second operations.
+  Retain display details for the latest 128 entries and compact older completed
+  operations into pageable rows. `max_tool_steps` limits the tools on a page.
+- Match tool completion events by `tool_call_id` first, then by arguments when
+  an upstream event has no ID. Preserve explicit error states even when an
+  error message is empty.
+- Prevent short answer and reasoning fragments from being replaced by the
+  initial processing frame while a card is being created. The first frame is
+  held for up to 250 ms and can flush earlier after 12 characters or sentence
+  punctuation; tool state and timing updates keep their existing cadence.
+- Isolate non-Feishu turns from stale callback context, clean interruption
+  mappings in both directions, and ensure only the final recursive turn owns
+  completion delivery. Keep same-card continuation usage totals and callbacks.
+- Keep native delivery available when card creation or completion fails. Capture
+  background results sent directly through the adapter even when the upstream
+  method returns `None`. Retry explicitly rejected native sends through the card.
+
+### Fixed — configuration and multiplexed profiles
+
+- Update configuration through a validated temporary file, timestamped backup,
+  and atomic replacement. A failed reload keeps the last known-good profile
+  configuration, and runtime TTL reads follow the refreshed value.
+- Share monitoring counters and patch state across plugin copies in one process.
+  Use the active profile's controller for configuration reloads.
+- Recognize the official standalone Feishu adapter used with Hermes `v1.1.2`.
+
+### Validation
+
+- Default suite: **2,804 passed**.
+- Both interactive and CardKit tests followed the navigation buttons through
+  **153 operations** after completion and checked the order of every row.
+- Official Hermes compatibility suite: **28 passed, 2 optional legacy reaction
+  checks skipped** because the upstream `add_reaction`/`delete_reaction` names
+  no longer exist; the current private methods were verified.
+- Ruff reported 326 existing diagnostics, down from 332 with no new findings.
+  Verified the wheel against source and imported it in an isolated installation.
+
 ## v1.83 (2026-12-22, personal fork)
 
 ### Changed — more complete first answer frame

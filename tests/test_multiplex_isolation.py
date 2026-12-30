@@ -319,6 +319,24 @@ def test_controller_registry_is_shared_across_copies(two_copies, tmp_path) -> No
     assert ctrl_other._profile_home == other_home.resolve()
 
 
+def test_commands_handle_controller_owned_by_another_copy(two_copies, tmp_path, monkeypatch) -> None:
+    first, second = two_copies
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    path = tmp_path / 'config.yaml'
+    path.write_text('hermes_lark_streaming: {print_step: 2}', encoding='utf8')
+    ctrl = _sub(first, 'controller').get_controller(tmp_path)
+    a, b = _sub(first, 'aowen'), _sub(second, 'aowen')
+    assert ctrl._cfg.print_step == 2
+    path.write_text('hermes_lark_streaming: {print_step: 7}', encoding='utf8')
+    assert b._handle_config_reload()['header']['template'] == 'green'
+    assert ctrl._cfg.print_step == 7
+    a._do_reset()
+    a.record_card_created()
+    assert b.get_metrics()['cards_created'] == 1
+    b._do_reset()
+    assert a.get_metrics()['cards_created'] == 0
+
+
 def test_patch_context_state_is_shared_across_copies(two_copies) -> None:
     """A wrapper installed by copy A must see turn context written by copy B.
 

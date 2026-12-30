@@ -7,10 +7,15 @@ import threading
 import time
 from typing import Any
 
+if __package__ == 'aowen':  # Standalone command tests import this module directly.
+    from runtime_globals import shared_object
+else:
+    from ..runtime_globals import shared_object
+
 _logger = logging.getLogger("hermes_lark_streaming")
 
-# Pitfall: Feishu API calls run in real OS threads; concurrent increments
-_metrics_lock = threading.Lock()
+# Gateway wrappers and commands can be installed by different plugin copies.
+_metrics_lock = shared_object('aowen.metrics.lock', threading.Lock)
 
 # Hold strong refs to fire-and-forget tasks (prevent mid-execution GC).
 _aowen_pending_tasks: set = set()
@@ -33,9 +38,34 @@ def _fresh_metrics(*, active_sessions: int = 0, started_at: float | None = None)
     }
 
 
-_metrics: dict[str, Any] = _fresh_metrics()
+_metrics: dict[str, Any] = shared_object('aowen.metrics', _fresh_metrics)
 
-_error_codes: dict[int, int] = {}  # error_code → count
+_error_codes: dict[int, int] = shared_object('aowen.error_codes', dict)
+
+def track_card(session: Any) -> None:
+    """Count a published session once, allowing a successful seal repair to replace failure."""
+    with _metrics_lock:
+        previous = session._metric_bucket
+        if session.state == 'completed':
+            current = 'cards_completed'
+        elif session.state == 'aborted' or session._was_aborted or session._disposed:
+            current = 'cards_aborted'
+        elif session.is_terminal_phase:
+            current = 'cards_failed'
+        else:
+            current = 'active_sessions'
+        if previous == current:
+            return
+        if previous is None:
+            _metrics['cards_created'] += 1
+        elif previous == 'active_sessions' or session._metric_epoch == _metrics['started_at']:
+            # Reset carries over active sessions only. A pre-reset failure
+            # repaired later must not subtract another card's failure.
+            _metrics[previous] = max(0, _metrics[previous] - 1)
+        _metrics[current] += 1
+        session._metric_bucket = current
+        session._metric_epoch = _metrics['started_at']
+
 
 def record_card_created() -> None:
     with _metrics_lock:
@@ -308,10 +338,9 @@ def build_status_card() -> dict[str, Any]:
     try:
         from ..controller import get_controller
         from ..patching import _patch_status
-        from ..config import Config
 
         ctrl = get_controller()
-        cfg = Config()
+        cfg = ctrl._cfg
 
         ctrl_ready = ctrl.enabled and ctrl._client_ok()
         creds_status = ("已就绪", "success") if ctrl_ready else ("未就绪", "error")
@@ -529,12 +558,12 @@ def build_interrupt_hint_card() -> dict[str, Any]:
 def _handle_config_reload() -> dict:
     """Handle /aowen config reload."""
     try:
-        from ..config import Config
-        cfg = Config()
-        cfg.reload()
+        from ..controller import get_controller
+
+        get_controller()._cfg.reload()
         _logger.info("HLS: config reloaded via /aowen config reload")
         return _card("配置已重新加载", "green", [
-                    _icon_div("success", "**配置已重新加载，新配置已立即生效。**",
+                    _icon_div("success", "**配置已重新加载。新卡片使用更新后的显示设置。**",
                               icon_color="green", icon_size="20px 20px"),
                     {"tag": "hr"},
                     _footer_note(f"加载时间: {time.strftime('%Y-%m-%d %H:%M:%S')}"),
@@ -611,14 +640,12 @@ def handle_pre_gateway_dispatch(event: Any, gateway: Any = None, **kwargs) -> di
 
 def _do_reset() -> None:
     """Reset metrics counters."""
-    global _metrics, _error_codes
-
     with _metrics_lock:
         old_created = _metrics["cards_created"]
         old_errors = _metrics["api_errors"]
 
         # reset keeps the live active-session count; started_at restarts
-        _metrics = _fresh_metrics(active_sessions=_metrics["active_sessions"])
+        _metrics.update(_fresh_metrics(active_sessions=_metrics["active_sessions"]))
         _error_codes.clear()
 
     _logger.info("HLS: metrics reset (was: created=%d, errors=%d)", old_created, old_errors)

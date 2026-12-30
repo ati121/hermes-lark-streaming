@@ -98,6 +98,44 @@ async def test_live_then_sealed_page_navigation_and_detail_return():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("interactive", [True, False])
+async def test_sealed_history_keeps_every_operation_past_128(interactive):
+    ctrl, session = pipeline(153, interactive=interactive)
+    session.state = COMPLETING
+    assert await ctrl._do_linear_complete(session)
+    assert session.unified_state is None
+    client = ctrl._client
+    if interactive:
+        first = client.update_card.await_args.args[1]
+        current = panel(first)
+    else:
+        await ctrl.on_tool_page(card_msg_id="om_card", cursor=0)
+        action, = client.cardkit_batch_update.await_args.args[1]
+        current = action["params"]["partial_element"]
+    remaining = 153
+    while remaining:
+        rows = current["elements"]
+        files = [row.get("elements", [row])[0].get("text", {}).get("content", "") for row in rows]
+        files = [name for name in files if name.startswith("cache_")]
+        start = remaining - len(files)
+        assert files and files == [f"cache_{i}.yaml" for i in range(start, remaining)]
+        older = next((r for r in rows if r.get("text", {}).get("content", "").startswith("查看更早")), None)
+        remaining = start
+        if not remaining:
+            assert older is None
+            break
+        assert older and callback(older)["cursor"] == remaining
+        await ctrl.on_tool_page(card_msg_id="om_card", **callback(older))
+        if interactive:
+            updated = client.update_card.await_args.args[1]
+            assert card_fits(updated) and updated["body"]["elements"][1:] == first["body"]["elements"][1:]
+            current = panel(updated)
+        else:
+            action, = client.cardkit_batch_update.await_args.args[1]
+            current = action["params"]["partial_element"]
+
+
+@pytest.mark.asyncio
 async def test_native_sealed_page_updates_only_existing_panel():
     ctrl, session = pipeline(interactive=False)
     await ctrl._do_linear_complete(session)

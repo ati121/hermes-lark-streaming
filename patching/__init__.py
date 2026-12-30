@@ -120,6 +120,10 @@ _msg_ctx: contextvars.ContextVar[dict[str, Any] | None] = shared_object(
     "patching.msg_ctx",
     lambda: contextvars.ContextVar("hermes_lark_streaming_msg_ctx", default=None),
 )
+_non_feishu_turn = shared_object(
+    'patching.non_feishu_turn',
+    lambda: contextvars.ContextVar('hermes_lark_streaming_non_feishu_turn', default=False),
+)
 
 # ── Cross-copy shared state (multiplex) ────────────────────────────────
 #
